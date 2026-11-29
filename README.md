@@ -15,6 +15,29 @@
 
 Most email MCP servers only do IMAP reads. This one does **everything**: read, search, send, reply, forward, bulk operations, Microsoft Graph API, and Exchange Web Services — with real OAuth2, multi-account, and multi-provider support. Written in Rust for speed and safety.
 
+## What's New in v0.7.3
+
+For hosts that own the OAuth2 sign-in and launch `mail-mcp` once per request.
+Existing configurations behave as before.
+
+- **`MAIL_OAUTH2_<ID>_ACCESS_TOKEN` takes a host-managed access token.** It is
+  used as is for IMAP and SMTP XOAUTH2 and never refreshed, so the host keeps
+  the refresh token (which Microsoft rotates on every refresh) and passes a
+  fresh access token on each launch. With it, `CLIENT_ID` and `REFRESH_TOKEN`
+  are optional. An expired or rejected token is an `auth_failed` error that
+  names the variable; the token never appears in logs or errors. Environment
+  or `.env` only, not a TOML field.
+- **`CLIENT_SECRET` is optional.** Missing or empty means a public client: the
+  refresh request sends no `client_secret`, as `none` already did.
+- **Every NO or BAD reply to IMAP LOGIN is `auth_failed`,** with the server
+  text kept, for example Gmail's `[ALERT] Application-specific password
+  required`. These used to be reported as `internal` errors.
+- `imap_verify_account` now says "Account verification failed" in its summary
+  when the check fails, instead of always reporting success.
+- `RUST_LOG=trace` no longer writes IMAP passwords or tokens to the log.
+  async-imap traces every command on the wire, so it is now capped at `debug`
+  unless `RUST_LOG` names `async_imap` explicitly.
+
 ## What's New in v0.7.2
 
 Two opt-out settings for hosts that launch `mail-mcp` as an embedded
@@ -882,9 +905,12 @@ see the [TOML configuration reference](docs/advanced-configuration.md#toml-confi
 | Variable | Required | Default | Description |
 |----------|----------|---------|-------------|
 | `MAIL_OAUTH2_<ID>_PROVIDER` | Yes | — | `google` or `microsoft` |
-| `MAIL_OAUTH2_<ID>_CLIENT_ID` | Yes | — | OAuth2 client ID |
-| `MAIL_OAUTH2_<ID>_CLIENT_SECRET` | Yes | — | Client secret (`none` for public clients) |
-| `MAIL_OAUTH2_<ID>_REFRESH_TOKEN` | Yes | — | Refresh token |
+| `MAIL_OAUTH2_<ID>_CLIENT_ID` | Yes* | — | OAuth2 client ID |
+| `MAIL_OAUTH2_<ID>_CLIENT_SECRET` | No | — | Client secret; omit (or `none`) for public clients |
+| `MAIL_OAUTH2_<ID>_REFRESH_TOKEN` | Yes* | — | Refresh token |
+| `MAIL_OAUTH2_<ID>_ACCESS_TOKEN` | No | — | Host-managed access token, used as is and never refreshed. Environment or `.env` only, not a TOML field |
+
+\* Not needed when `MAIL_OAUTH2_<ID>_ACCESS_TOKEN` is set.
 
 ### Graph API OAuth2 (per account)
 
@@ -892,7 +918,7 @@ see the [TOML configuration reference](docs/advanced-configuration.md#toml-confi
 |----------|----------|---------|-------------|
 | `MAIL_GRAPH_<ID>_PROVIDER` | Yes | — | `microsoft` |
 | `MAIL_GRAPH_<ID>_CLIENT_ID` | Yes | — | OAuth2 client ID |
-| `MAIL_GRAPH_<ID>_CLIENT_SECRET` | Yes | — | Client secret (`none` for public clients) |
+| `MAIL_GRAPH_<ID>_CLIENT_SECRET` | No | — | Client secret; omit (or `none`) for public clients |
 | `MAIL_GRAPH_<ID>_REFRESH_TOKEN` | Yes | — | Refresh token (Mail.Send scope) |
 
 ### EWS — Exchange Web Services (per account, simplest for Microsoft)
