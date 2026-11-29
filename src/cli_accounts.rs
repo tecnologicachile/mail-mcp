@@ -88,7 +88,13 @@ pub(crate) fn public_text(text: &str) -> String {
     redact_jwt(&redact_bearer(&redact_assignments(text)))
 }
 
-const SECRET_KEYS: &[&str] = &["refresh_token", "client_secret", "password", "pass"];
+const SECRET_KEYS: &[&str] = &[
+    "refresh_token",
+    "access_token",
+    "client_secret",
+    "password",
+    "pass",
+];
 
 fn redact_assignments(text: &str) -> String {
     let lower = text.to_ascii_lowercase();

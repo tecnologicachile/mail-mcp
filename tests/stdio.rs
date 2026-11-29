@@ -117,6 +117,13 @@ impl Session {
     /// Send a request and return its response. Every stdout line read on the
     /// way must be a JSON-RPC 2.0 message.
     fn request(&mut self, id: u64, method: &str, params: Value) -> Value {
+        let message = self.response(id, method, params);
+        assert!(message.get("error").is_none(), "{method} failed: {message}");
+        message
+    }
+
+    /// Like [`Self::request`], but a JSON-RPC error response is returned too.
+    fn response(&mut self, id: u64, method: &str, params: Value) -> Value {
         self.send(&json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params}));
         let deadline = Instant::now() + TIMEOUT;
         loop {
@@ -127,7 +134,6 @@ impl Session {
                 .unwrap_or_else(|_| panic!("no response to {method} within {TIMEOUT:?}"));
             let message = json_rpc(&line);
             if message.get("id") == Some(&json!(id)) {
-                assert!(message.get("error").is_none(), "{method} failed: {line}");
                 return message;
             }
         }
@@ -471,4 +477,321 @@ fn transport_still_comes_from_the_environment() {
     let stdout = String::from_utf8_lossy(&output.stdout);
     assert!(output.status.success(), "{stdout}");
     assert!(stdout.contains("transport: http"), "{stdout}");
+}
+
+/// Plaintext IMAP stand-in for one connection. `auth_reply` answers
+/// AUTHENTICATE XOAUTH2 and LOGIN (for example `OK done` or `NO ...`).
+/// The returned channel yields the decoded SASL and LOGIN lines it saw.
+fn fake_imap(auth_reply: &'static str) -> (u16, Receiver<Vec<String>>) {
+    use base64::Engine;
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("imap listener");
+    let port = listener.local_addr().expect("imap address").port();
+    let (sender, seen) = mpsc::channel();
+    std::thread::spawn(move || {
+        let Ok((stream, _)) = listener.accept() else {
+            return;
+        };
+        let mut writer = stream.try_clone().expect("clone stream");
+        let mut reader = BufReader::new(stream);
+        let mut lines = Vec::new();
+        let _ = writer.write_all(b"* OK fake IMAP ready\r\n");
+        let mut line = String::new();
+        loop {
+            line.clear();
+            if reader.read_line(&mut line).unwrap_or(0) == 0 {
+                break;
+            }
+            let mut parts = line.trim_end().splitn(3, ' ');
+            let tag = parts.next().unwrap_or("*").to_owned();
+            let command = parts.next().unwrap_or("").to_ascii_uppercase();
+            let rest = parts.next().unwrap_or("").to_owned();
+            let reply = match command.as_str() {
+                "AUTHENTICATE" => {
+                    let _ = writer.write_all(b"+ \r\n");
+                    let mut sasl = String::new();
+                    let _ = reader.read_line(&mut sasl);
+                    let decoded = base64::engine::general_purpose::STANDARD
+                        .decode(sasl.trim())
+                        .unwrap_or_default();
+                    lines.push(format!("SASL {}", String::from_utf8_lossy(&decoded)));
+                    lines.push(format!("RAW {}", sasl.trim()));
+                    format!("{tag} {auth_reply}\r\n")
+                }
+                "LOGIN" => {
+                    lines.push(format!("LOGIN {rest}"));
+                    format!("{tag} {auth_reply}\r\n")
+                }
+                "CAPABILITY" => format!("* CAPABILITY IMAP4rev1 AUTH=XOAUTH2\r\n{tag} OK done\r\n"),
+                "LOGOUT" => format!("* BYE\r\n{tag} OK done\r\n"),
+                _ => format!("{tag} OK done\r\n"),
+            };
+            let _ = writer.write_all(reply.as_bytes());
+            if command == "LOGOUT" || (reply.contains(" NO ") && command != "CAPABILITY") {
+                break;
+            }
+        }
+        let _ = sender.send(lines);
+    });
+    (port, seen)
+}
+
+/// Fail if any secret, or the raw base64 SASL line carrying it, is in `text`.
+fn assert_no_leak(text: &str, secrets: &[&str], lines: &[String]) {
+    for secret in secrets {
+        assert!(!text.contains(secret), "secret leaked");
+    }
+    for raw in lines.iter().filter_map(|line| line.strip_prefix("RAW ")) {
+        assert!(!raw.is_empty() && !text.contains(raw), "SASL blob leaked");
+    }
+}
+
+/// The environment an embedding host such as ERPSync Host launches with.
+fn embedded_env(port: &str) -> Vec<(&'static str, String)> {
+    vec![
+        ("MAIL_CONFIG_FILE", "none".to_owned()),
+        ("MAIL_DOTENV", "false".to_owned()),
+        ("MAIL_UPDATE_CHECK", "false".to_owned()),
+        ("MAIL_IMAP_WRITE_ENABLED", "false".to_owned()),
+        ("MAIL_SMTP_WRITE_ENABLED", "false".to_owned()),
+        ("MAIL_DRAFTS_ENABLED", "false".to_owned()),
+        ("MAIL_IMAP_WORK_HOST", "127.0.0.1".to_owned()),
+        ("MAIL_IMAP_WORK_PORT", port.to_owned()),
+        ("MAIL_IMAP_WORK_SECURE", "false".to_owned()),
+        ("MAIL_IMAP_WORK_USER", "user@outlook.com".to_owned()),
+        ("RUST_LOG", "trace".to_owned()),
+    ]
+}
+
+/// Run `imap_verify_account` for account `work`; returns the tool envelope,
+/// stderr, and whether any HTTPS request (a token refresh) was attempted.
+fn verify_work_account(env: &[(&'static str, String)]) -> (Value, String, bool) {
+    let proxy = std::net::TcpListener::bind("127.0.0.1:0").expect("proxy listener");
+    let proxy_url = format!("http://{}", proxy.local_addr().expect("proxy address"));
+    let dirs = Dirs::without_config();
+    let pairs: Vec<(&str, &str)> = env.iter().map(|(k, v)| (*k, v.as_str())).collect();
+    let mut cmd = server(&dirs, &pairs);
+    for key in ["NO_PROXY", "no_proxy", "HTTP_PROXY", "http_proxy"] {
+        cmd.env_remove(key);
+    }
+    for key in ["HTTPS_PROXY", "https_proxy", "ALL_PROXY", "all_proxy"] {
+        cmd.env(key, &proxy_url);
+    }
+    let mut session = Session::start(cmd);
+    session.initialize();
+    let response = session.request(
+        3,
+        "tools/call",
+        json!({"name": "imap_verify_account", "arguments": {"account_id": "work"}}),
+    );
+    let result = &response["result"];
+    let envelope = match result.get("structuredContent") {
+        Some(structured) => structured.clone(),
+        None => {
+            let text = result["content"][0]["text"].as_str().expect("tool text");
+            serde_json::from_str(text).expect("tool text is JSON")
+        }
+    };
+    let stderr = session.finish();
+    proxy.set_nonblocking(true).expect("nonblocking proxy");
+    (envelope, stderr, proxy.accept().is_ok())
+}
+
+#[test]
+fn host_managed_access_token_authenticates_imap_without_refresh() {
+    let token = "EwBIA8l6BAAU.host-access-token-accepted";
+    let (port, seen) = fake_imap("OK AUTHENTICATE completed");
+    let mut env = embedded_env(&port.to_string());
+    env.push(("MAIL_OAUTH2_WORK_PROVIDER", "microsoft".to_owned()));
+    env.push(("MAIL_OAUTH2_WORK_ACCESS_TOKEN", token.to_owned()));
+    let (envelope, stderr, refreshed) = verify_work_account(&env);
+    let lines = seen.recv_timeout(TIMEOUT).expect("fake IMAP lines");
+    assert_eq!(
+        lines.first().map(String::as_str),
+        Some(format!("SASL user=user@outlook.com\x01auth=Bearer {token}\x01\x01").as_str()),
+        "{lines:?}"
+    );
+    assert_eq!(envelope["data"]["ok"], json!(true), "{envelope}");
+    assert_eq!(
+        envelope["summary"],
+        json!("Account verification succeeded"),
+        "{envelope}"
+    );
+    assert!(
+        !refreshed,
+        "a host-managed token must not trigger a refresh"
+    );
+    assert_no_leak(&stderr, &[token], &lines);
+    assert_no_leak(&envelope.to_string(), &[token], &lines);
+}
+
+#[test]
+fn rejected_access_token_is_auth_failed_without_the_token() {
+    let token = "EwBIA8l6BAAU.host-access-token-expired";
+    let (port, seen) = fake_imap("NO AUTHENTICATE failed.");
+    let mut env = embedded_env(&port.to_string());
+    env.push(("MAIL_OAUTH2_WORK_PROVIDER", "microsoft".to_owned()));
+    env.push(("MAIL_OAUTH2_WORK_ACCESS_TOKEN", token.to_owned()));
+    let (envelope, stderr, refreshed) = verify_work_account(&env);
+    let issue = &envelope["data"]["issues"][0];
+    assert_eq!(envelope["data"]["ok"], json!(false), "{envelope}");
+    assert_eq!(
+        envelope["summary"],
+        json!("Account verification failed"),
+        "{envelope}"
+    );
+    assert_eq!(issue["code"], json!("auth_failed"), "{envelope}");
+    assert_eq!(issue["stage"], json!("connect_authenticated"), "{envelope}");
+    let message = issue["message"].as_str().expect("issue message");
+    assert!(message.contains("AUTHENTICATE failed."), "{message}");
+    assert!(
+        message.contains("MAIL_OAUTH2_WORK_ACCESS_TOKEN"),
+        "{message}"
+    );
+    assert!(
+        !refreshed,
+        "a rejected host-managed token must not be refreshed"
+    );
+    let lines = seen.recv_timeout(TIMEOUT).expect("fake IMAP lines");
+    assert!(lines.iter().any(|l| l.starts_with("RAW ")), "{lines:?}");
+    assert_no_leak(&stderr, &[token], &lines);
+    assert_no_leak(&envelope.to_string(), &[token], &lines);
+}
+
+#[test]
+fn login_rejection_is_auth_failed_with_the_server_text() {
+    let pass = "wrong-app-password-value";
+    let (port, seen) = fake_imap(
+        "NO [ALERT] Application-specific password required: https://support.google.com/accounts/answer/185833 (Failure)",
+    );
+    let mut env = embedded_env(&port.to_string());
+    env.push(("MAIL_IMAP_WORK_PASS", pass.to_owned()));
+    let (envelope, stderr, _) = verify_work_account(&env);
+    let lines = seen.recv_timeout(TIMEOUT).expect("fake IMAP lines");
+    assert!(lines.iter().any(|l| l.starts_with("LOGIN")), "{lines:?}");
+    let issue = &envelope["data"]["issues"][0];
+    assert_eq!(issue["code"], json!("auth_failed"), "{envelope}");
+    let message = issue["message"].as_str().expect("issue message");
+    assert!(
+        message.contains("[ALERT] Application-specific password required"),
+        "{message}"
+    );
+    assert!(
+        !envelope.to_string().contains(pass),
+        "password leaked to the result"
+    );
+    assert!(!stderr.contains(pass), "password leaked to stderr");
+}
+
+/// Plaintext SMTP stand-in for one connection; `auth_reply` answers AUTH
+/// (for example `235 2.7.0 Accepted`). Yields the decoded XOAUTH2 strings.
+fn fake_smtp(auth_reply: &'static str) -> (u16, Receiver<Vec<String>>) {
+    use base64::Engine;
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("smtp listener");
+    let port = listener.local_addr().expect("smtp address").port();
+    let (sender, seen) = mpsc::channel();
+    std::thread::spawn(move || {
+        let Ok((stream, _)) = listener.accept() else {
+            return;
+        };
+        let mut writer = stream.try_clone().expect("clone stream");
+        let mut reader = BufReader::new(stream);
+        let mut lines = Vec::new();
+        let _ = writer.write_all(b"220 fake ESMTP\r\n");
+        let mut line = String::new();
+        loop {
+            line.clear();
+            if reader.read_line(&mut line).unwrap_or(0) == 0 {
+                break;
+            }
+            let upper = line.trim_end().to_ascii_uppercase();
+            let reply = if upper.starts_with("EHLO") {
+                "250-fake\r\n250 AUTH XOAUTH2\r\n".to_owned()
+            } else if upper.starts_with("AUTH XOAUTH2") {
+                let mut initial = line.trim_end()["AUTH XOAUTH2".len()..].trim().to_owned();
+                if initial.is_empty() {
+                    let _ = writer.write_all(b"334 \r\n");
+                    let mut next = String::new();
+                    let _ = reader.read_line(&mut next);
+                    initial = next.trim().to_owned();
+                }
+                let decoded = base64::engine::general_purpose::STANDARD
+                    .decode(&initial)
+                    .unwrap_or_default();
+                lines.push(format!("SASL {}", String::from_utf8_lossy(&decoded)));
+                lines.push(format!("RAW {initial}"));
+                format!("{auth_reply}\r\n")
+            } else if upper.starts_with("QUIT") {
+                "221 bye\r\n".to_owned()
+            } else {
+                "250 ok\r\n".to_owned()
+            };
+            let _ = writer.write_all(reply.as_bytes());
+            if upper.starts_with("QUIT") || reply.starts_with('5') {
+                break;
+            }
+        }
+        let _ = sender.send(lines);
+    });
+    (port, seen)
+}
+
+/// Run `smtp_verify_account` for account `work` with a host-managed token.
+fn verify_work_smtp(auth_reply: &'static str, token: &str) -> (Value, String, Vec<String>) {
+    let (port, seen) = fake_smtp(auth_reply);
+    let dirs = Dirs::without_config();
+    let port = port.to_string();
+    let mut env: Vec<(&str, &str)> = vec![
+        ("MAIL_CONFIG_FILE", "none"),
+        ("MAIL_DOTENV", "false"),
+        ("MAIL_UPDATE_CHECK", "false"),
+        ("MAIL_SMTP_WORK_HOST", "127.0.0.1"),
+        ("MAIL_SMTP_WORK_PORT", &port),
+        ("MAIL_SMTP_WORK_SECURE", "plain"),
+        ("MAIL_SMTP_WORK_USER", "user@outlook.com"),
+        ("MAIL_OAUTH2_WORK_PROVIDER", "microsoft"),
+        ("MAIL_OAUTH2_WORK_ACCESS_TOKEN", token),
+        ("RUST_LOG", "trace"),
+    ];
+    // An IMAP account is required at startup; it is never contacted here.
+    env.extend([
+        ("MAIL_IMAP_WORK_HOST", "imap.example.invalid"),
+        ("MAIL_IMAP_WORK_USER", "user@outlook.com"),
+    ]);
+    let mut session = Session::start(server(&dirs, &env));
+    session.initialize();
+    let response = session.response(
+        3,
+        "tools/call",
+        json!({"name": "smtp_verify_account", "arguments": {"account_id": "work"}}),
+    );
+    let stderr = session.finish();
+    let lines = seen.recv_timeout(TIMEOUT).unwrap_or_default();
+    (response, stderr, lines)
+}
+
+#[test]
+fn host_managed_access_token_authenticates_smtp() {
+    let token = "EwBIA8l6BAAU.host-smtp-token";
+    let (response, stderr, lines) = verify_work_smtp("235 2.7.0 Accepted", token);
+    assert!(response.get("error").is_none(), "{response}");
+    assert_eq!(
+        lines.first().map(String::as_str),
+        Some(format!("SASL user=user@outlook.com\x01auth=Bearer {token}\x01\x01").as_str()),
+        "{lines:?} {response}"
+    );
+    assert_no_leak(&stderr, &[token], &lines);
+    assert_no_leak(&response.to_string(), &[token], &lines);
+
+    let (response, stderr, lines) =
+        verify_work_smtp("535 5.7.3 Authentication unsuccessful", token);
+    assert!(lines.iter().any(|l| l.starts_with("RAW ")), "{lines:?}");
+    let text = response.to_string();
+    assert_eq!(
+        response["error"]["data"]["code"],
+        json!("auth_failed"),
+        "{text}"
+    );
+    assert!(text.contains("535"), "{text}");
+    assert_no_leak(&stderr, &[token], &lines);
+    assert_no_leak(&text, &[token], &lines);
 }

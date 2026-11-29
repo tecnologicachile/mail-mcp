@@ -359,7 +359,9 @@ fn load_account(
 /// Discover and load OAuth2 account configurations from the settings map.
 ///
 /// Scans for `MAIL_OAUTH2_*_PROVIDER` keys. For each found, loads
-/// `CLIENT_ID`, `CLIENT_SECRET`, and `REFRESH_TOKEN`.
+/// `CLIENT_ID`, `CLIENT_SECRET` (optional), `REFRESH_TOKEN`, and the optional
+/// host-managed `ACCESS_TOKEN`, which makes `CLIENT_ID` and `REFRESH_TOKEN`
+/// optional.
 fn load_oauth2_accounts(settings: &Settings) -> AppResult<HashMap<String, OAuth2AccountConfig>> {
     let segments = segments_with_suffix(settings, "MAIL_OAUTH2_", "PROVIDER");
 
@@ -410,30 +412,48 @@ fn load_oauth2_fields(
     let provider = OAuth2Provider::parse(&provider_str).map_err(|_| {
         AppError::InvalidInput(format!("invalid OAuth2 provider setting {prefix}PROVIDER"))
     })?;
-    let client_id = required_setting_for(
-        settings,
-        &format!("{prefix}CLIENT_ID"),
-        account_id,
-        "OAuth2",
-    )?;
-    let client_secret = required_setting_for(
-        settings,
-        &format!("{prefix}CLIENT_SECRET"),
-        account_id,
-        "OAuth2",
-    )?;
-    let refresh_token = required_setting_for(
-        settings,
-        &format!("{prefix}REFRESH_TOKEN"),
-        account_id,
-        "OAuth2",
-    )?;
+    // Only MAIL_OAUTH2_* accepts ACCESS_TOKEN; the env filter drops it elsewhere.
+    let access_token = optional_setting(settings, &format!("{prefix}ACCESS_TOKEN"));
+    // A host-managed access token needs no client id or refresh token.
+    let (client_id, refresh_token) = if access_token.is_some() {
+        (
+            optional_setting(settings, &format!("{prefix}CLIENT_ID")).unwrap_or_default(),
+            optional_setting(settings, &format!("{prefix}REFRESH_TOKEN")).unwrap_or_default(),
+        )
+    } else {
+        (
+            required_setting_for(
+                settings,
+                &format!("{prefix}CLIENT_ID"),
+                account_id,
+                "OAuth2",
+            )?,
+            required_setting_for(
+                settings,
+                &format!("{prefix}REFRESH_TOKEN"),
+                account_id,
+                "OAuth2",
+            )?,
+        )
+    };
+    // Missing or empty secret = public client: the refresh sends no client_secret.
+    let client_secret =
+        optional_setting(settings, &format!("{prefix}CLIENT_SECRET")).unwrap_or_default();
     Ok(OAuth2AccountConfig {
         provider,
         client_id,
         client_secret: SecretString::new(client_secret.into()),
         refresh_token: SecretString::new(refresh_token.into()),
+        access_token: access_token.map(|token| SecretString::new(token.into())),
     })
+}
+
+/// A setting with surrounding whitespace removed, or `None` when unset or blank.
+fn optional_setting(settings: &Settings, key: &str) -> Option<String> {
+    setting(settings, key)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_owned)
 }
 
 /// Discover and load EWS account configurations from the settings map.
@@ -483,6 +503,7 @@ fn load_ews_accounts(
                 client_id,
                 client_secret: SecretString::new(client_secret.into()),
                 refresh_token: SecretString::new(refresh_token.into()),
+                access_token: None,
             },
         );
     }
@@ -1153,5 +1174,61 @@ mod tests {
         let message = upload.to_string();
         assert!(message.contains("MAIL_ATTACHMENT_UPLOAD_DIR"));
         assert!(!message.contains(secret));
+    }
+
+    #[test]
+    fn host_managed_access_token_needs_no_client_or_refresh_token() {
+        use secrecy::ExposeSecret;
+        let token = "eyJ0eXAi.host-access-token";
+        let loaded = ServerConfig::load(&settings(&[
+            ("MAIL_IMAP_WORK_HOST", "outlook.office365.com"),
+            ("MAIL_IMAP_WORK_USER", "user@outlook.com"),
+            ("MAIL_SMTP_WORK_HOST", "smtp-mail.outlook.com"),
+            ("MAIL_SMTP_WORK_USER", "user@outlook.com"),
+            ("MAIL_OAUTH2_WORK_PROVIDER", "microsoft"),
+            ("MAIL_OAUTH2_WORK_ACCESS_TOKEN", token),
+        ]))
+        .unwrap();
+        assert_eq!(loaded.accounts["work"].auth_method, AuthMethod::OAuth2);
+        assert!(loaded.accounts["work"].pass.is_none());
+        assert_eq!(loaded.smtp_accounts["work"].auth_method, AuthMethod::OAuth2);
+        let oauth = &loaded.oauth2_accounts["work"];
+        assert_eq!(
+            oauth.access_token.as_ref().map(|t| t.expose_secret()),
+            Some(token)
+        );
+        assert!(!format!("{oauth:?}").contains(token));
+    }
+
+    #[test]
+    fn client_secret_is_optional_and_refresh_token_still_required() {
+        use secrecy::ExposeSecret;
+        let public = ServerConfig::load(&settings(&[
+            ("MAIL_IMAP_WORK_HOST", "outlook.office365.com"),
+            ("MAIL_IMAP_WORK_USER", "user@outlook.com"),
+            ("MAIL_OAUTH2_WORK_PROVIDER", "microsoft"),
+            (
+                "MAIL_OAUTH2_WORK_CLIENT_ID",
+                "9e5f94bc-e8a4-4e73-b8be-63364c29d753",
+            ),
+            ("MAIL_OAUTH2_WORK_REFRESH_TOKEN", "refresh"),
+        ]))
+        .unwrap();
+        let oauth = &public.oauth2_accounts["work"];
+        assert!(oauth.client_secret.expose_secret().is_empty());
+        assert!(oauth.access_token.is_none());
+
+        let missing = ServerConfig::load(&settings(&[
+            ("MAIL_IMAP_WORK_HOST", "outlook.office365.com"),
+            ("MAIL_IMAP_WORK_USER", "user@outlook.com"),
+            ("MAIL_OAUTH2_WORK_PROVIDER", "microsoft"),
+            ("MAIL_OAUTH2_WORK_CLIENT_ID", "id"),
+        ]))
+        .unwrap_err();
+        assert!(
+            missing
+                .to_string()
+                .contains("missing MAIL_OAUTH2_WORK_REFRESH_TOKEN")
+        );
     }
 }

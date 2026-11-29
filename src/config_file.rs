@@ -318,7 +318,7 @@ pub(crate) fn is_config_key(key: &str) -> bool {
 pub(crate) fn is_account_env_key(key: &str) -> bool {
     is_scoped_key(key, "MAIL_IMAP_", IMAP_ENV_SUFFIXES)
         || is_scoped_key(key, "MAIL_SMTP_", SMTP_ENV_SUFFIXES)
-        || is_scoped_key(key, "MAIL_OAUTH2_", OAUTH_ENV_SUFFIXES)
+        || is_scoped_key(key, "MAIL_OAUTH2_", IMAP_OAUTH_ENV_SUFFIXES)
         || is_scoped_key(key, "MAIL_GRAPH_", OAUTH_ENV_SUFFIXES)
         || is_scoped_key(key, "MAIL_EWS_", EWS_ENV_SUFFIXES)
 }
@@ -334,7 +334,7 @@ pub(crate) fn account_id_from_env_key(key: &str) -> Option<String> {
     }
     scoped_segment(key, "MAIL_IMAP_", IMAP_ENV_SUFFIXES)
         .or_else(|| scoped_segment(key, "MAIL_SMTP_", SMTP_ENV_SUFFIXES))
-        .or_else(|| scoped_segment(key, "MAIL_OAUTH2_", OAUTH_ENV_SUFFIXES))
+        .or_else(|| scoped_segment(key, "MAIL_OAUTH2_", IMAP_OAUTH_ENV_SUFFIXES))
         .or_else(|| scoped_segment(key, "MAIL_GRAPH_", OAUTH_ENV_SUFFIXES))
         .or_else(|| scoped_segment(key, "MAIL_EWS_", EWS_ENV_SUFFIXES))
         .map(str::to_ascii_lowercase)
@@ -1136,6 +1136,15 @@ const SMTP_ENV_SUFFIXES: &[&str] = &[
     "FROM_EMAIL",
 ];
 const OAUTH_ENV_SUFFIXES: &[&str] = &["PROVIDER", "CLIENT_ID", "CLIENT_SECRET", "REFRESH_TOKEN"];
+/// `MAIL_OAUTH2_*` also takes a host-managed `ACCESS_TOKEN`. It is
+/// environment-only (short-lived), so it has no TOML field.
+const IMAP_OAUTH_ENV_SUFFIXES: &[&str] = &[
+    "PROVIDER",
+    "CLIENT_ID",
+    "CLIENT_SECRET",
+    "REFRESH_TOKEN",
+    "ACCESS_TOKEN",
+];
 const EWS_ENV_SUFFIXES: &[&str] = &["USER", "CLIENT_ID", "CLIENT_SECRET", "REFRESH_TOKEN"];
 
 const SETTINGS: &[Field] = &[

@@ -455,6 +455,10 @@ Per account:
 - `MAIL_IMAP_<ACCOUNT>_SECURE` (default `true`)
 - `MAIL_IMAP_<ACCOUNT>_USER` (required)
 - `MAIL_IMAP_<ACCOUNT>_PASS` (required unless matching generic OAuth2 credentials are configured)
+- `MAIL_OAUTH2_<ACCOUNT>_PROVIDER` (`google` or `microsoft`; declares the OAuth2 account)
+- `MAIL_OAUTH2_<ACCOUNT>_CLIENT_ID`, `MAIL_OAUTH2_<ACCOUNT>_REFRESH_TOKEN` (required unless `ACCESS_TOKEN` is set)
+- `MAIL_OAUTH2_<ACCOUNT>_CLIENT_SECRET` (optional; missing, empty or `none` = public client, no `client_secret` in the refresh)
+- `MAIL_OAUTH2_<ACCOUNT>_ACCESS_TOKEN` (optional; environment or `.env` only, not a TOML field): host-managed access token used as is for IMAP/SMTP XOAUTH2, never refreshed. A rejected token fails with `auth_failed`; the message names the variable and never contains the token
 
 Server-wide:
 
@@ -473,6 +477,8 @@ Transport (see `docs/advanced-configuration.md#remote-http-transport`):
 - `MAIL_MCP_HTTP_HOST` (default `127.0.0.1`)
 - `MAIL_MCP_HTTP_PORT` (default `8000`)
 - `MAIL_MCP_HTTP_PATH` (default `/mcp`)
+
+Authentication errors: any NO/BAD reply to IMAP LOGIN or AUTHENTICATE, and an SMTP 534/535 or other auth rejection, is `auth_failed` (not retryable) with the server text kept and secrets removed. `imap_verify_account`, `imap_list_mailboxes`, `imap_search_messages`, `imap_get_message`, `imap_get_attachment`, `imap_get_message_raw`, `imap_update_message_flags`, `imap_copy_message`, `imap_move_message` and `imap_delete_message` report it as an issue (`data.issues[]` with `stage: "connect_authenticated"`, `data.status: "failed"`). The other tools, including `imap_search_all_mailboxes`, `imap_mailbox_status`, the bulk and search-and tools and every `smtp_*` tool, return a JSON-RPC error whose `data.code` is `auth_failed`. Clients should handle both.
 
 Startup:
 

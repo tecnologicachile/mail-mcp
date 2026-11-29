@@ -267,6 +267,15 @@ The repository publishes GitHub Release archives/installers via cargo-dist.
   tokens are persisted (unset = in-memory rotation only). Entries carry a
   fingerprint of the env token they came from, so a changed env token wins.
   Read and write failures are logged, never fatal.
+- `MAIL_OAUTH2_<ID>_ACCESS_TOKEN`: host-managed access token for IMAP/SMTP
+  XOAUTH2, returned as is by `TokenManager::get_access_token` and never
+  refreshed or stored; `CLIENT_ID` and `REFRESH_TOKEN` become optional.
+  Environment or `.env` only (in `IMAP_OAUTH_ENV_SUFFIXES`, not in `OAUTH_FIELDS`), and
+  only for `MAIL_OAUTH2_*`, not `MAIL_GRAPH_*`. `CLIENT_SECRET` is optional for
+  every OAuth2 account: missing or empty = public client.
+- IMAP LOGIN/AUTHENTICATE: any NO/BAD reply is `AuthFailed` with the server
+  text (see `login_error` and `server_reply_text` in `src/imap.rs`); the
+  password or token is removed from the message.
 - `MAIL_DOTENV`: legacy `.env` discovery (default `true`; searched in the
   working directory and its parents). `false` turns it off: no `MAIL_*` keys are
   read and no other variables are exported. Process environment only (a `.env`

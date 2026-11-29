@@ -85,6 +85,63 @@ fn socket_timeout(server: &ServerConfig) -> Duration {
     Duration::from_millis(server.socket_timeout_ms)
 }
 
+/// Classify a failed IMAP LOGIN.
+///
+/// A NO or BAD reply is the server rejecting the credentials, whatever its
+/// text says (Gmail answers `[ALERT] Application-specific password required`),
+/// so it is `AuthFailed` with the server text kept. Other failures keep the
+/// older text heuristic. The password is removed from the message.
+fn login_error(error: &async_imap::error::Error, pass: &str) -> AppError {
+    let msg = redact(&error.to_string(), pass);
+    match error {
+        async_imap::error::Error::No(text) | async_imap::error::Error::Bad(text) => {
+            let text = redact(&server_reply_text(text), pass);
+            AppError::AuthFailed(format!("IMAP LOGIN rejected: {text}"))
+        }
+        _ if msg.to_ascii_lowercase().contains("auth") || msg.contains("LOGIN") => {
+            AppError::AuthFailed(msg)
+        }
+        _ => AppError::Internal(msg),
+    }
+}
+
+/// Server text of a NO/BAD reply as the server sent it.
+///
+/// async-imap renders these replies as `code: Some(Alert), info: Some("...")`.
+/// This turns that into `[ALERT] ...`, keeping any other response code as
+/// written. Text in another shape is returned unchanged.
+fn server_reply_text(text: &str) -> String {
+    let Some((code, info)) = text
+        .strip_prefix("code: ")
+        .and_then(|rest| rest.split_once(", info: "))
+    else {
+        return text.to_owned();
+    };
+    let info = match info
+        .strip_prefix("Some(\"")
+        .and_then(|i| i.strip_suffix("\")"))
+    {
+        Some(quoted) => quoted.replace("\\\"", "\"").replace("\\\\", "\\"),
+        None if info == "None" => String::new(),
+        None => info.to_owned(),
+    };
+    let code = match code {
+        "None" => String::new(),
+        "Some(Alert)" => "[ALERT] ".to_owned(),
+        other => format!("[{other}] "),
+    };
+    format!("{code}{info}").trim().to_owned()
+}
+
+/// Replace every occurrence of `secret` in `text`.
+fn redact(text: &str, secret: &str) -> String {
+    if secret.is_empty() {
+        text.to_owned()
+    } else {
+        text.replace(secret, "[redacted]")
+    }
+}
+
 /// Connect to IMAP server and authenticate
 ///
 /// Performs full connection sequence with timeouts:
@@ -111,7 +168,8 @@ fn socket_timeout(server: &ServerConfig) -> Duration {
 ///
 /// - `InvalidInput` if hostname is invalid for TLS SNI (TLS mode only)
 /// - `Timeout` if any connection phase times out
-/// - `AuthFailed` if authentication fails
+/// - `AuthFailed` if authentication fails, including any NO/BAD reply to
+///   LOGIN or AUTHENTICATE (the server text is kept, secrets are not)
 /// - `Internal` for TCP, TLS, or greeting failures
 pub async fn connect_authenticated(
     server: &ServerConfig,
@@ -171,6 +229,7 @@ pub async fn connect_authenticated(
             })?;
             let access_token = tm.get_access_token(&account.account_id).await?;
             let authenticator = XOAuth2Authenticator::new(&account.user, &access_token);
+            let static_token = tm.uses_static_token(&account.account_id);
 
             timeout(
                 greeting_duration,
@@ -180,8 +239,21 @@ pub async fn connect_authenticated(
             .map_err(|_| AppError::Timeout("IMAP XOAUTH2 authenticate timeout".to_owned()))
             .and_then(|r| {
                 r.map_err(|(e, _)| {
-                    let msg = e.to_string();
-                    AppError::AuthFailed(format!("XOAUTH2 authentication failed: {msg}"))
+                    let msg = match &e {
+                        async_imap::error::Error::No(text)
+                        | async_imap::error::Error::Bad(text) => server_reply_text(text),
+                        other => other.to_string(),
+                    };
+                    let msg = redact(&msg, &access_token);
+                    let hint = if static_token {
+                        format!(
+                            " (MAIL_OAUTH2_{}_ACCESS_TOKEN was rejected; it may be expired)",
+                            account.account_id.to_ascii_uppercase()
+                        )
+                    } else {
+                        String::new()
+                    };
+                    AppError::AuthFailed(format!("XOAUTH2 authentication failed: {msg}{hint}"))
                 })
             })?
         }
@@ -198,16 +270,7 @@ pub async fn connect_authenticated(
             )
             .await
             .map_err(|_| AppError::Timeout("IMAP login timeout".to_owned()))
-            .and_then(|r| {
-                r.map_err(|(e, _)| {
-                    let msg = e.to_string();
-                    if msg.to_ascii_lowercase().contains("auth") || msg.contains("LOGIN") {
-                        AppError::AuthFailed(msg)
-                    } else {
-                        AppError::Internal(msg)
-                    }
-                })
-            })?
+            .and_then(|r| r.map_err(|(e, _)| login_error(&e, pass.expose_secret())))?
         }
     };
 
@@ -2139,5 +2202,32 @@ mod tests {
             !command.contains('('),
             "expected no flags parenthesis when flags is None: {command:?}"
         );
+    }
+
+    #[test]
+    fn login_rejection_keeps_server_text_without_the_password() {
+        let error = async_imap::error::Error::No(
+            "code: Some(Alert), info: Some(\"Application-specific password required: pw-123\")"
+                .to_owned(),
+        );
+        let mapped = super::login_error(&error, "pw-123");
+        assert!(matches!(mapped, crate::errors::AppError::AuthFailed(_)));
+        assert_eq!(
+            mapped.to_string(),
+            "authentication failed: IMAP LOGIN rejected: [ALERT] Application-specific password required: [redacted]"
+        );
+        let plain = super::login_error(
+            &async_imap::error::Error::No(
+                "code: None, info: Some(\"Please log in via your web browser\")".to_owned(),
+            ),
+            "x",
+        );
+        assert!(
+            plain
+                .to_string()
+                .ends_with("rejected: Please log in via your web browser")
+        );
+        let io = super::login_error(&async_imap::error::Error::ConnectionLost, "x");
+        assert!(matches!(io, crate::errors::AppError::Internal(_)));
     }
 }

@@ -186,8 +186,14 @@ These sections can coexist in one file under separate account IDs. Tokens must
 already have been obtained with the permissions required by the corresponding
 API; the CLI does not acquire initial tokens. The generic `oauth2` section is
 for IMAP/SMTP authentication. `graph_oauth2` and `ews` use separate credentials
-because their token scopes differ. For a public client, `client_secret = "none"`
-is a literal sentinel, not a secret placeholder.
+because their token scopes differ. For a public client, omit `client_secret` or
+set `client_secret = "none"`, a literal sentinel, not a secret placeholder.
+
+A host that manages the OAuth2 sign-in itself can pass a short-lived access
+token in `MAIL_OAUTH2_<ID>_ACCESS_TOKEN` instead. It is used as is for IMAP and
+SMTP XOAUTH2 and never refreshed; `client_id` and `refresh_token` are then
+optional. The variable is read from the environment or `.env` only and has no
+TOML field.
 
 ```toml
 [accounts.work.imap]
@@ -296,9 +302,9 @@ Both sections have the same fields:
 | Field | TOML type | Required / default | Environment suffix |
 |---|---|---|---|
 | `provider` | string | Required; `"google"` or `"microsoft"` for IMAP/SMTP; use `"microsoft"` for Graph | `PROVIDER` |
-| `client_id` | string | Required | `CLIENT_ID` |
-| `client_secret` | string | Required; use `"none"` for a public client | `CLIENT_SECRET` |
-| `refresh_token` | string | Required; token with scopes for the selected protocol | `REFRESH_TOKEN` |
+| `client_id` | string | Required, unless `MAIL_OAUTH2_<ID>_ACCESS_TOKEN` is set | `CLIENT_ID` |
+| `client_secret` | string | Optional; omit or use `"none"` for a public client | `CLIENT_SECRET` |
+| `refresh_token` | string | Required, unless `MAIL_OAUTH2_<ID>_ACCESS_TOKEN` is set; token with scopes for the selected protocol | `REFRESH_TOKEN` |
 
 Graph sending needs `Mail.Send`; drafts need `Mail.ReadWrite`. The read-only
 `accounts test` Graph check lists drafts, so send-only permission is not enough

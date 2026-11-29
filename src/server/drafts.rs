@@ -1409,6 +1409,7 @@ mod tests {
             client_id: "client".to_owned(),
             client_secret: secrecy::SecretString::new("none".into()),
             refresh_token: secrecy::SecretString::new("token".into()),
+            access_token: None,
         }
     }
 

@@ -276,9 +276,14 @@ impl MailImapServer {
         finalize_tool(
             started,
             "imap_verify_account",
-            self.verify_account_impl(input)
-                .await
-                .map(|data| ("Account verification succeeded".to_owned(), data)),
+            self.verify_account_impl(input).await.map(|data| {
+                let summary = if data["ok"] == serde_json::Value::Bool(true) {
+                    "Account verification succeeded"
+                } else {
+                    "Account verification failed"
+                };
+                (summary.to_owned(), data)
+            }),
         )
     }
 

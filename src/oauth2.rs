@@ -15,9 +15,17 @@
 //! ```text
 //! MAIL_OAUTH2_<SEGMENT>_PROVIDER=google|microsoft
 //! MAIL_OAUTH2_<SEGMENT>_CLIENT_ID=...
-//! MAIL_OAUTH2_<SEGMENT>_CLIENT_SECRET=...
+//! MAIL_OAUTH2_<SEGMENT>_CLIENT_SECRET=...   # optional: omit for a public client
 //! MAIL_OAUTH2_<SEGMENT>_REFRESH_TOKEN=...
+//! MAIL_OAUTH2_<SEGMENT>_ACCESS_TOKEN=...    # optional: host-managed token
 //! ```
+//!
+//! # Host-managed access token
+//!
+//! With `ACCESS_TOKEN` set, that token is used as is for XOAUTH2 and never
+//! refreshed; `CLIENT_ID` and `REFRESH_TOKEN` become optional. The embedding
+//! host owns the refresh token and passes a fresh access token on each launch.
+//! A rejected token surfaces as `AuthFailed`.
 //!
 //! # Refresh token rotation
 //!
@@ -85,6 +93,9 @@ pub struct OAuth2AccountConfig {
     pub client_id: String,
     pub client_secret: SecretString,
     pub refresh_token: SecretString,
+    /// Host-managed access token (`MAIL_OAUTH2_<ID>_ACCESS_TOKEN`). When set,
+    /// it is returned as is and no refresh is attempted.
+    pub access_token: Option<SecretString>,
 }
 
 // ─── Cached token ────────────────────────────────────────────────────────────
@@ -141,6 +152,9 @@ impl TokenManager {
         if let Some(store) = &store {
             let file = store.read();
             for (account_id, config) in &configs {
+                if config.access_token.is_some() {
+                    continue;
+                }
                 let key = store_key(kind, account_id);
                 if let Some(token) = file.lookup(&key, config.refresh_token.expose_secret()) {
                     tracing::info!(account_id, kind, "using stored OAuth2 refresh token");
@@ -163,12 +177,28 @@ impl TokenManager {
         self.configs.contains_key(account_id)
     }
 
+    /// Whether the account uses a host-managed access token (no refresh).
+    pub fn uses_static_token(&self, account_id: &str) -> bool {
+        self.configs
+            .get(account_id)
+            .is_some_and(|config| config.access_token.is_some())
+    }
+
     /// Get a valid access token for the given account.
     ///
-    /// Returns a cached token if it is still valid (with refresh margin),
+    /// A host-managed access token is returned as is. Otherwise returns a
+    /// cached token if it is still valid (with refresh margin),
     /// otherwise performs a refresh_token grant. Implements a two-strike
     /// retry: if the first refresh fails, waits 1 second and retries once.
     pub async fn get_access_token(&self, account_id: &str) -> AppResult<String> {
+        if let Some(token) = self
+            .configs
+            .get(account_id)
+            .and_then(|config| config.access_token.as_ref())
+        {
+            return Ok(token.expose_secret().to_owned());
+        }
+
         // Check cache first
         {
             let cache = self.cache.lock().await;
@@ -617,5 +647,25 @@ mod tests {
             expires_at: Instant::now() + Duration::from_secs(TOKEN_REFRESH_MARGIN_SECS - 1),
         };
         assert!(!expired.is_valid());
+    }
+
+    #[tokio::test]
+    async fn host_managed_access_token_is_returned_without_refresh() {
+        let config = OAuth2AccountConfig {
+            provider: OAuth2Provider::Microsoft,
+            client_id: String::new(),
+            client_secret: SecretString::new(String::new().into()),
+            refresh_token: SecretString::new(String::new().into()),
+            access_token: Some(SecretString::new("host-token".into())),
+        };
+        let manager =
+            TokenManager::new(HashMap::from([("work".to_owned(), config)]), "oauth2", None);
+        assert!(manager.uses_static_token("work"));
+        assert!(!manager.uses_static_token("other"));
+        // No token endpoint is reachable here; a refresh attempt would fail.
+        assert_eq!(
+            manager.get_access_token("work").await.unwrap(),
+            "host-token"
+        );
     }
 }

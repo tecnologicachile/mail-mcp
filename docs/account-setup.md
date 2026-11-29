@@ -155,8 +155,9 @@ Each account uses a segment name (e.g., `DEFAULT`, `WORK`, `PERSONAL`):
 | `MAIL_SMTP_<SEG>_SECURE` | No | starttls | `starttls`, `tls`, or `plain` |
 | `MAIL_OAUTH2_<SEG>_PROVIDER` | No | — | `google` or `microsoft` |
 | `MAIL_OAUTH2_<SEG>_CLIENT_ID` | No | — | OAuth2 client ID |
-| `MAIL_OAUTH2_<SEG>_CLIENT_SECRET` | No | — | OAuth2 client secret (use `none` for public clients) |
+| `MAIL_OAUTH2_<SEG>_CLIENT_SECRET` | No | — | OAuth2 client secret (omit or use `none` for public clients) |
 | `MAIL_OAUTH2_<SEG>_REFRESH_TOKEN` | No | — | OAuth2 refresh token |
+| `MAIL_OAUTH2_<SEG>_ACCESS_TOKEN` | No | — | Host-managed access token, used as is and never refreshed (`CLIENT_ID` and `REFRESH_TOKEN` then optional) |
 
 Global settings:
 

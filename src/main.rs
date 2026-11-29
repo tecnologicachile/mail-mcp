@@ -167,33 +167,51 @@ async fn check_for_updates() -> Option<String> {
 /// At `info`, rmcp logs every JSON-RPC response in full, which includes
 /// message subjects and bodies. When `RUST_LOG` sets a global level of
 /// `info` or more verbose without naming rmcp, rmcp is capped at `warn`.
+///
+/// At `trace`, async-imap logs every IMAP command and response on the wire,
+/// including the LOGIN password and the XOAUTH2 token. When `RUST_LOG` sets a
+/// global `trace` without naming async_imap, async_imap is capped at `debug`.
 fn log_filter(rust_log: Option<&str>) -> EnvFilter {
-    let filter = EnvFilter::new(rust_log.unwrap_or_default());
-    if !caps_rmcp(rust_log) {
-        return filter;
+    let mut filter = EnvFilter::new(rust_log.unwrap_or_default());
+    for (target, cap, levels) in LOG_CAPS {
+        if !caps_target(rust_log, target, levels) {
+            continue;
+        }
+        if let Ok(directive) = format!("{target}={cap}").parse() {
+            filter = filter.add_directive(directive);
+        }
     }
-    match "rmcp=warn".parse() {
-        Ok(directive) => filter.add_directive(directive),
-        Err(_) => filter,
-    }
+    filter
 }
 
-fn caps_rmcp(rust_log: Option<&str>) -> bool {
+/// Crates capped by [`log_filter`]: target, cap, and the global levels that
+/// trigger it.
+const LOG_CAPS: &[(&str, &str, &[&str])] = &[
+    ("rmcp", "warn", &["info", "debug", "trace"]),
+    ("async_imap", "debug", &["trace"]),
+];
+
+/// Whether `rust_log` sets one of `levels` globally without naming `target`.
+fn caps_target(rust_log: Option<&str>, target: &str, levels: &[&str]) -> bool {
     let Some(value) = rust_log else {
         return false;
     };
     let directives: Vec<&str> = value.split(',').map(str::trim).collect();
-    if directives.iter().any(|d| d.starts_with("rmcp")) {
+    if directives.iter().any(|d| d.starts_with(target)) {
         return false;
     }
     directives
         .iter()
-        .any(|d| matches!(d.to_ascii_lowercase().as_str(), "info" | "debug" | "trace"))
+        .any(|d| levels.contains(&d.to_ascii_lowercase().as_str()))
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{caps_rmcp, log_filter};
+    use super::{caps_target, log_filter};
+
+    fn caps_rmcp(rust_log: Option<&str>) -> bool {
+        caps_target(rust_log, "rmcp", &["info", "debug", "trace"])
+    }
 
     #[test]
     fn rmcp_is_capped_only_for_verbose_global_levels() {
@@ -213,6 +231,23 @@ mod tests {
         }
         for value in ["info,rmcp=info", "debug, rmcp::transport=debug"] {
             assert!(!caps_rmcp(Some(value)), "{value}");
+        }
+    }
+
+    #[test]
+    fn async_imap_wire_trace_is_capped_unless_named() {
+        assert!(
+            log_filter(Some("trace"))
+                .to_string()
+                .contains("async_imap=debug")
+        );
+        for value in ["debug", "info", "trace,async_imap=trace", "mail_mcp=trace"] {
+            assert!(
+                !log_filter(Some(value))
+                    .to_string()
+                    .contains("async_imap=debug"),
+                "{value}"
+            );
         }
     }
 }
