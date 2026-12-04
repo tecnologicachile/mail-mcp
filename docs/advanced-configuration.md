@@ -255,7 +255,7 @@ be supplied by their corresponding process environment variable instead.
 | `cursor_max_entries` | integer | `512`; cursor capacity | `MAIL_IMAP_CURSOR_MAX_ENTRIES` |
 | `max_mailboxes` | integer | `200`, clamped to `1..=10000` | `MAIL_IMAP_MAX_MAILBOXES` |
 | `search_concurrency` | integer | `4`, clamped to `1..=8` | `MAIL_IMAP_SEARCH_CONCURRENCY` |
-| `attachment_download_dir` | string | Unset; downloads use the system temp directory unless the tool supplies `output_dir` | `MAIL_ATTACHMENT_DOWNLOAD_DIR` |
+| `attachment_download_dir` | string | Unset; downloads use the system temp directory. The tool's `output_dir` can only pick a subdirectory inside it | `MAIL_ATTACHMENT_DOWNLOAD_DIR` |
 | `attachment_upload_dir` | string | Unset; any readable outbound attachment path is allowed | `MAIL_ATTACHMENT_UPLOAD_DIR` |
 | `oauth2_token_store` | string | Unset; rotated OAuth2 refresh tokens stay in memory | `MAIL_OAUTH2_TOKEN_STORE` |
 
@@ -291,6 +291,7 @@ Environment prefix: `MAIL_SMTP_<ID>_`, with uppercase `ID`.
 | `security` | string | `"starttls"`; also `"tls"` (alias `"ssl"`) or `"plain"` (alias `"none"`). Plaintext is only suitable for trusted networks | `SECURE` |
 | `save_sent` | boolean | Unset; falls back to `settings.smtp_save_sent`, then `false` for Gmail/Zoho and `true` for other hosts | `SAVE_SENT` |
 | `from_email` | string | Defaults to `user`; optional sender-address override, validated when set | `FROM_EMAIL` |
+| `from_name` | string | Unset; display name for the From header, at most 200 characters, no control characters | `FROM_NAME` |
 
 The TOML key is `security`, not `secure`, for SMTP.
 

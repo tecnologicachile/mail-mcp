@@ -1134,6 +1134,7 @@ const SMTP_ENV_SUFFIXES: &[&str] = &[
     "SECURE",
     "SAVE_SENT",
     "FROM_EMAIL",
+    "FROM_NAME",
 ];
 const OAUTH_ENV_SUFFIXES: &[&str] = &["PROVIDER", "CLIENT_ID", "CLIENT_SECRET", "REFRESH_TOKEN"];
 /// `MAIL_OAUTH2_*` also takes a host-managed `ACCESS_TOKEN`. It is
@@ -1292,6 +1293,11 @@ const SMTP_FIELDS: &[Field] = &[
     Field {
         name: "from_email",
         env_suffix: "FROM_EMAIL",
+        kind: ValueKind::String,
+    },
+    Field {
+        name: "from_name",
+        env_suffix: "FROM_NAME",
         kind: ValueKind::String,
     },
 ];

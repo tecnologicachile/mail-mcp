@@ -795,3 +795,42 @@ fn host_managed_access_token_authenticates_smtp() {
     assert_no_leak(&stderr, &[token], &lines);
     assert_no_leak(&text, &[token], &lines);
 }
+
+/// A prompt-injected `output_dir` outside the download directory is refused
+/// as `invalid_input` before any IMAP connection, and nothing is created there.
+#[test]
+fn attachment_output_dir_outside_the_download_dir_is_rejected() {
+    let dirs = Dirs::without_config();
+    let downloads = dirs.work.path().join("downloads");
+    let autostart = dirs.home.path().join(".config").join("autostart");
+    let downloads_value = downloads.to_str().expect("utf-8 path").to_owned();
+    let mut env = embedded_env("1");
+    env.push(("MAIL_IMAP_WORK_PASS", "unused".to_owned()));
+    env.push(("MAIL_ATTACHMENT_DOWNLOAD_DIR", downloads_value));
+    env.retain(|(key, _)| *key != "RUST_LOG");
+    let pairs: Vec<(&str, &str)> = env.iter().map(|(k, v)| (*k, v.as_str())).collect();
+    let mut session = Session::start(server(&dirs, &pairs));
+    session.initialize();
+    for (id, output_dir) in [
+        (3, autostart.to_str().expect("utf-8 path").to_owned()),
+        (4, "../escape".to_owned()),
+    ] {
+        let response = session.response(
+            id,
+            "tools/call",
+            json!({"name": "imap_get_attachment", "arguments": {
+                "account_id": "work",
+                "message_id": "imap:work:INBOX:1:2",
+                "part_id": "2",
+                "output_dir": output_dir,
+            }}),
+        );
+        let error = &response["error"];
+        assert_eq!(error["data"]["code"], json!("invalid_input"), "{response}");
+        let message = error["message"].as_str().expect("error message");
+        assert!(message.contains("output_dir must be inside"), "{message}");
+    }
+    session.finish();
+    assert!(!autostart.exists(), "nothing may be created outside");
+    assert!(!dirs.work.path().join("escape").exists());
+}

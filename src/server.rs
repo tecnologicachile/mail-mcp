@@ -2249,6 +2249,15 @@ impl MailImapServer {
         let encoded_message_id = msg_id.encode();
 
         let account = self.config.get_account(&input.account_id)?;
+        // Resolve the destination before touching IMAP so an out-of-scope
+        // output_dir fails fast as invalid_input.
+        let root = self
+            .config
+            .attachment_download_dir
+            .clone()
+            .map(PathBuf::from)
+            .unwrap_or_else(std::env::temp_dir);
+        let dir = resolve_download_dir(&root, input.output_dir.as_deref())?;
         let mut issues = Vec::new();
         let mut session =
             match imap::connect_authenticated(&self.config, account, self.token_manager.as_deref())
@@ -2316,16 +2325,6 @@ impl MailImapServer {
             )));
         };
 
-        let dir = input
-            .output_dir
-            .clone()
-            .or_else(|| self.config.attachment_download_dir.clone())
-            .map(PathBuf::from)
-            .unwrap_or_else(std::env::temp_dir);
-        std::fs::create_dir_all(&dir).map_err(|e| {
-            AppError::Internal(format!("failed creating output dir {}: {e}", dir.display()))
-        })?;
-
         let safe_name = sanitize_attachment_filename(att.filename.as_deref(), &att.part_id);
         let file_name = format!(
             "{}_{}_{}",
@@ -2335,6 +2334,12 @@ impl MailImapServer {
         );
         let path = dir.join(&file_name);
         let size_bytes = att.bytes.len();
+        if std::fs::symlink_metadata(&path).is_ok_and(|meta| meta.file_type().is_symlink()) {
+            return Err(AppError::InvalidInput(format!(
+                "refusing to write attachment through a symlink at {}",
+                path.display()
+            )));
+        }
         std::fs::write(&path, &att.bytes).map_err(|e| {
             AppError::Internal(format!(
                 "failed writing attachment to {}: {e}",
@@ -3673,7 +3678,7 @@ impl MailImapServer {
             self.config.attachment_upload_dir.as_deref(),
         )?;
 
-        let from_addr = smtp_config.effective_from().to_owned();
+        let from_addr = smtp_config.sender_header();
 
         let composition = smtp::EmailComposition {
             from: from_addr,
@@ -3828,7 +3833,7 @@ impl MailImapServer {
         }
 
         let composition = smtp::EmailComposition {
-            from: smtp_config.effective_from().to_owned(),
+            from: smtp_config.sender_header(),
             to: to.clone(),
             cc,
             bcc: vec![],
@@ -3944,7 +3949,7 @@ impl MailImapServer {
         let smtp_config = self.config.get_smtp_account(&input.account_id)?;
 
         let composition = smtp::EmailComposition {
-            from: smtp_config.effective_from().to_owned(),
+            from: smtp_config.sender_header(),
             to: input.to.clone(),
             cc: vec![],
             bcc: vec![],
@@ -4970,6 +4975,75 @@ fn decode_attachments(
         .collect()
 }
 
+/// Resolve the directory `imap_get_attachment` writes into.
+///
+/// `root` is `MAIL_ATTACHMENT_DOWNLOAD_DIR`, else the system temp dir; it is
+/// operator-chosen, so it is created if missing. A caller-supplied
+/// `output_dir` is untrusted (a prompt-injected model could otherwise plant
+/// attachment bytes in autostart or drop-in directories): a relative value
+/// resolves under `root`, an absolute one must already point inside it, `..`
+/// is rejected, and symlinks are resolved before and after creating missing
+/// directories so the final directory is always inside `root`.
+fn resolve_download_dir(root: &Path, output_dir: Option<&str>) -> AppResult<PathBuf> {
+    std::fs::create_dir_all(root).map_err(|e| {
+        AppError::Internal(format!(
+            "failed creating download dir {}: {e}",
+            root.display()
+        ))
+    })?;
+    let Some(requested) = output_dir.map(str::trim).filter(|v| !v.is_empty()) else {
+        return Ok(root.to_path_buf());
+    };
+    // Canonical paths are only used for the containment decision. The path
+    // handed back keeps the root as configured, so callers do not get the
+    // Windows verbatim form (`\\?\C:\...`) or macOS `/private/...`.
+    let canonical_root = std::fs::canonicalize(root).map_err(|e| {
+        AppError::Internal(format!(
+            "download dir {} is not usable: {e}",
+            root.display()
+        ))
+    })?;
+    let outside = || {
+        AppError::InvalidInput(format!(
+            "output_dir must be inside the download directory ({}); set \
+             MAIL_ATTACHMENT_DOWNLOAD_DIR to change it",
+            root.display()
+        ))
+    };
+    let requested = Path::new(requested);
+    if requested
+        .components()
+        .any(|c| matches!(c, std::path::Component::ParentDir))
+    {
+        return Err(outside());
+    }
+    let candidate = if requested.is_absolute() {
+        requested.to_path_buf()
+    } else {
+        root.join(requested)
+    };
+    // Check the deepest existing ancestor before creating anything, so a
+    // symlink inside the root cannot make create_dir_all build directories
+    // elsewhere.
+    let existing = candidate
+        .ancestors()
+        .find(|p| p.exists())
+        .ok_or_else(outside)?;
+    let existing = std::fs::canonicalize(existing).map_err(|_| outside())?;
+    if !existing.starts_with(&canonical_root) {
+        return Err(outside());
+    }
+    std::fs::create_dir_all(&candidate).map_err(|e| {
+        AppError::Internal(format!(
+            "failed creating output dir {}: {e}",
+            candidate.display()
+        ))
+    })?;
+    let dir = std::fs::canonicalize(&candidate).map_err(|_| outside())?;
+    let relative = dir.strip_prefix(&canonical_root).map_err(|_| outside())?;
+    Ok(root.join(relative))
+}
+
 /// Read a local file for an outbound attachment. Returns (bytes, filename).
 ///
 /// When `upload_dir` is set (from `MAIL_ATTACHMENT_UPLOAD_DIR`, already
@@ -5272,7 +5346,7 @@ mod tests {
     use super::{
         build_search_query, cap_mailboxes, encode_raw_source_base64, escape_imap_quoted,
         mailbox_in_scope, normalize_thread_message_id, partition_round_robin, read_attachment_file,
-        sanitize_attachment_filename, select_attachment, sort_newest_first,
+        resolve_download_dir, sanitize_attachment_filename, select_attachment, sort_newest_first,
         validate_email_no_wrapper_leak, validate_flag, validate_mailbox, validate_search_input,
         validate_search_text,
     };
@@ -5304,6 +5378,99 @@ mod tests {
         // no match returns None.
         assert!(select_attachment(&atts, Some("9.9"), None).is_none());
         assert!(select_attachment(&atts, None, Some("missing.txt")).is_none());
+    }
+
+    /// Fresh temp tree: <base>/downloads (the download root) and
+    /// <base>/elsewhere. Returns (base, canonical download root).
+    fn download_fixture() -> (std::path::PathBuf, std::path::PathBuf) {
+        let base = std::env::temp_dir().join(format!("download-dir-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(base.join("downloads")).unwrap();
+        std::fs::create_dir_all(base.join("elsewhere")).unwrap();
+        let root = std::fs::canonicalize(base.join("downloads")).unwrap();
+        (base, root)
+    }
+
+    #[test]
+    fn download_dir_defaults_to_root_and_allows_subdirs() {
+        let (base, root) = download_fixture();
+        assert_eq!(resolve_download_dir(&root, None).unwrap(), root);
+        assert_eq!(resolve_download_dir(&root, Some("  ")).unwrap(), root);
+        let sub = resolve_download_dir(&root, Some("invoices/2026")).unwrap();
+        assert_eq!(sub, root.join("invoices").join("2026"));
+        assert!(sub.is_dir());
+        let absolute = root.join("absolute");
+        let resolved = resolve_download_dir(&root, Some(absolute.to_str().unwrap())).unwrap();
+        assert_eq!(resolved, absolute);
+        std::fs::remove_dir_all(base).unwrap();
+    }
+
+    /// The returned path keeps the root as configured (no canonical form), so
+    /// `file_path` looks the same as before 0.7.4.
+    #[test]
+    fn download_dir_keeps_the_configured_root_form() {
+        let (base, root) = download_fixture();
+        let configured = root.join("sub").join("..");
+        std::fs::create_dir_all(root.join("sub")).unwrap();
+        assert_eq!(resolve_download_dir(&configured, None).unwrap(), configured);
+        let sub = resolve_download_dir(&configured, Some("x")).unwrap();
+        assert_eq!(sub, configured.join("x"));
+        std::fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
+    fn download_dir_creates_a_missing_root() {
+        let (base, _) = download_fixture();
+        let fresh = base.join("fresh");
+        let resolved = resolve_download_dir(&fresh, None).unwrap();
+        assert_eq!(resolved, fresh);
+        assert!(fresh.is_dir());
+        std::fs::remove_dir_all(base).unwrap();
+    }
+
+    /// Regression for the inbound attachment write: a prompt-injected
+    /// `output_dir` must not place attacker bytes outside the download root.
+    #[test]
+    fn download_dir_rejects_paths_outside_the_root() {
+        let (base, root) = download_fixture();
+        let elsewhere = base.join("elsewhere").join("autostart");
+        let cases = [
+            elsewhere.to_str().unwrap().to_owned(),
+            "../elsewhere".to_owned(),
+            "sub/../../elsewhere".to_owned(),
+            root.join("..")
+                .join("elsewhere")
+                .to_str()
+                .unwrap()
+                .to_owned(),
+        ];
+        for case in &cases {
+            let err = resolve_download_dir(&root, Some(case)).unwrap_err();
+            assert!(
+                err.to_string().contains("output_dir must be inside"),
+                "{case}: {err}"
+            );
+        }
+        assert!(
+            !elsewhere.exists(),
+            "nothing may be created outside the root"
+        );
+        std::fs::remove_dir_all(base).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn download_dir_rejects_symlinks_leaving_the_root() {
+        let (base, root) = download_fixture();
+        std::os::unix::fs::symlink(base.join("elsewhere"), root.join("link")).unwrap();
+        for case in ["link", "link/deeper"] {
+            let err = resolve_download_dir(&root, Some(case)).unwrap_err();
+            assert!(
+                err.to_string().contains("output_dir must be inside"),
+                "{case}: {err}"
+            );
+        }
+        assert!(!base.join("elsewhere").join("deeper").exists());
+        std::fs::remove_dir_all(base).unwrap();
     }
 
     /// Fresh temp tree: <root>/allowed/ok.txt and <root>/secret.txt.

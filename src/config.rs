@@ -111,9 +111,9 @@ pub struct ServerConfig {
     /// Parallel IMAP connections used by `imap_search_all_mailboxes`
     /// (`MAIL_IMAP_SEARCH_CONCURRENCY`, clamped to `1..=MAX_SEARCH_CONCURRENCY`)
     pub search_concurrency: usize,
-    /// Default directory where `imap_get_attachment` saves downloaded
-    /// attachments. `None` = fall back to the system temp dir. A per-call
-    /// `output_dir` argument overrides this.
+    /// Directory where `imap_get_attachment` saves downloaded attachments.
+    /// `None` = the system temp dir. A per-call `output_dir` can only pick a
+    /// subdirectory inside it.
     pub attachment_download_dir: Option<String>,
     /// Directory that outbound `file_path` attachments must live under
     /// (canonicalized at startup). `None` = no restriction, any readable
@@ -572,6 +572,20 @@ fn load_smtp_accounts(
             _ => None,
         };
 
+        let from_name = match setting(settings, &format!("{prefix}FROM_NAME")) {
+            Some(v) if !v.trim().is_empty() => {
+                let v = v.trim();
+                if v.chars().any(char::is_control) || v.chars().count() > 200 {
+                    return Err(AppError::InvalidInput(format!(
+                        "SMTP account '{account_id}': {prefix}FROM_NAME must be at most 200 \
+                         characters with no control characters"
+                    )));
+                }
+                Some(v.to_owned())
+            }
+            _ => None,
+        };
+
         smtp_accounts.insert(
             account_id.clone(),
             SmtpAccountConfig {
@@ -584,6 +598,7 @@ fn load_smtp_accounts(
                 auth_method,
                 save_sent,
                 from_email,
+                from_name,
             },
         );
     }
@@ -834,6 +849,7 @@ mod tests {
                 auth_method: AuthMethod::Password,
                 save_sent: account_save_sent,
                 from_email: None,
+                from_name: None,
             },
         );
         ServerConfig {
@@ -1230,5 +1246,34 @@ mod tests {
                 .to_string()
                 .contains("missing MAIL_OAUTH2_WORK_REFRESH_TOKEN")
         );
+    }
+
+    #[test]
+    fn smtp_from_name_is_optional_trimmed_and_validated() {
+        let base = |extra: &[(&str, &str)]| {
+            let mut settings = crate::config_file::Settings::new();
+            for (k, v) in [
+                ("MAIL_SMTP_DEFAULT_HOST", "smtp.example.com"),
+                ("MAIL_SMTP_DEFAULT_USER", "me@example.com"),
+                ("MAIL_SMTP_DEFAULT_PASS", "secret"),
+            ]
+            .iter()
+            .chain(extra)
+            {
+                settings.insert((*k).to_owned(), (*v).to_owned());
+            }
+            super::load_smtp_accounts(&settings, &HashMap::new())
+        };
+        let accounts = base(&[]).unwrap();
+        assert_eq!(accounts["default"].from_name, None);
+        let accounts = base(&[("MAIL_SMTP_DEFAULT_FROM_NAME", "  Łukasz Żółć  ")]).unwrap();
+        assert_eq!(
+            accounts["default"].from_name.as_deref(),
+            Some("Łukasz Żółć")
+        );
+        let accounts = base(&[("MAIL_SMTP_DEFAULT_FROM_NAME", "   ")]).unwrap();
+        assert_eq!(accounts["default"].from_name, None);
+        let err = base(&[("MAIL_SMTP_DEFAULT_FROM_NAME", "Jane\r\nBcc: x@y")]).unwrap_err();
+        assert!(err.to_string().contains("FROM_NAME"), "{err}");
     }
 }

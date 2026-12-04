@@ -460,6 +460,8 @@ Per account:
 - `MAIL_OAUTH2_<ACCOUNT>_CLIENT_SECRET` (optional; missing, empty or `none` = public client, no `client_secret` in the refresh)
 - `MAIL_OAUTH2_<ACCOUNT>_ACCESS_TOKEN` (optional; environment or `.env` only, not a TOML field): host-managed access token used as is for IMAP/SMTP XOAUTH2, never refreshed. A rejected token fails with `auth_failed`; the message names the variable and never contains the token
 
+- `MAIL_SMTP_<ACCOUNT>_FROM_NAME` (optional): display name for the From header of SMTP sends, replies and forwards and of IMAP drafts (Graph and EWS use the mailbox's own name); at most 200 characters, no control characters
+
 Server-wide:
 
 - `MAIL_IMAP_WRITE_ENABLED` (default `false`)
@@ -470,6 +472,7 @@ Server-wide:
 - `MAIL_IMAP_MAX_MAILBOXES` (default `200`, clamped to `1..=10000`): cap for `imap_list_mailboxes`
 - `MAIL_IMAP_SEARCH_CONCURRENCY` (default `4`, clamped to `1..=8`): parallel connections for `imap_search_all_mailboxes`
 - `MAIL_OAUTH2_TOKEN_STORE` (default unset): file path where rotated OAuth2 refresh tokens are persisted; see `docs/advanced-configuration.md#oauth2-token-store`
+- `MAIL_ATTACHMENT_DOWNLOAD_DIR` (default: system temp dir): where `imap_get_attachment` saves files. Its `output_dir` argument may only name a subdirectory: relative paths resolve under the download dir, absolute paths must point inside it, and `..` or symlinks leaving it fail with `invalid_input`
 
 Transport (see `docs/advanced-configuration.md#remote-http-transport`):
 

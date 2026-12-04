@@ -253,6 +253,13 @@ The repository publishes GitHub Release archives/installers via cargo-dist.
   shared/group mailboxes where auth uses a personal account but the From
   should be the group address), set this to the group address. When unset,
   the From address defaults to `_USER`. Affects send, reply, and forward.
+- `MAIL_SMTP_<ID>_FROM_NAME`: optional display name for the From header
+  (`SmtpAccountConfig::sender_header`, which lettre quotes and RFC 2047
+  encodes). Max 200 characters, no control characters. TOML field `from_name`.
+  `effective_from()` stays the bare address for envelopes and self-matching.
+- `MAIL_ATTACHMENT_DOWNLOAD_DIR`: root for `imap_get_attachment` (default: the
+  system temp dir). The tool's `output_dir` is untrusted and confined to it by
+  `resolve_download_dir` in `src/server.rs`; never let it override the root.
 - `MAIL_IMAP_MAX_MAILBOXES`: cap on how many mailboxes `imap_list_mailboxes`
   returns (default `200`, clamped to `1..=10000`). The response always carries
   `total` and `truncated`, so a client can tell a capped list from a complete one.

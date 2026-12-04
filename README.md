@@ -15,6 +15,26 @@
 
 Most email MCP servers only do IMAP reads. This one does **everything**: read, search, send, reply, forward, bulk operations, Microsoft Graph API, and Exchange Web Services — with real OAuth2, multi-account, and multi-provider support. Written in Rust for speed and safety.
 
+## What's New in v0.7.4
+
+- **Security: `imap_get_attachment` can no longer write outside the download
+  directory.** Its `output_dir` argument was used as given, so a model
+  following instructions planted in an email could save attachment bytes into
+  any writable directory, such as a desktop autostart folder. `output_dir` is
+  now a subdirectory of `MAIL_ATTACHMENT_DOWNLOAD_DIR` (or of the system temp
+  dir when that is unset): relative paths resolve under it, absolute paths
+  must already point inside it, and `..` or symlinks that leave it are
+  rejected. **Behavior change:** a call that passed an absolute `output_dir`
+  elsewhere now fails with `invalid_input`; set `MAIL_ATTACHMENT_DOWNLOAD_DIR`
+  to the directory you want instead. Reported privately by Rathnadeepan
+  (HotWater-015).
+- **`MAIL_SMTP_<ID>_FROM_NAME` sets a sender display name** (#46, requested by
+  @jpalczewski). Mail sent, replied or forwarded over SMTP, and IMAP drafts,
+  show `Jane Doe <jane@example.com>` instead of the bare address. Non-ASCII
+  names are encoded. Also available as `from_name` in the TOML `smtp` table.
+  Unset, nothing changes. Graph and EWS sends and drafts keep the name set on
+  the mailbox.
+
 ## What's New in v0.7.3
 
 For hosts that own the OAuth2 sign-in and launch `mail-mcp` once per request.
@@ -798,8 +818,9 @@ Filename and MIME type are auto-detected from the file path. Reply with `include
 with the `message_id` and a `part_id` (from `imap_get_message`) or `filename`.
 It writes the decoded file to disk and returns the path — no size cap, and the
 binary stays out of the response. Set the default download directory with
-`MAIL_ATTACHMENT_DOWNLOAD_DIR` (falls back to the system temp dir), or pass
-`output_dir` per call.
+`MAIL_ATTACHMENT_DOWNLOAD_DIR` (falls back to the system temp dir). A per-call
+`output_dir` picks a subdirectory inside it; paths that leave it are rejected.
+See [docs/security.md](docs/security.md#inbound-attachment-scope).
 
 To limit which local files send tools may attach via `file_path`, set
 `MAIL_ATTACHMENT_UPLOAD_DIR`; paths outside it (including via `..` or
@@ -899,6 +920,7 @@ see the [TOML configuration reference](docs/advanced-configuration.md#toml-confi
 | `MAIL_SMTP_<ID>_PASS` | No | — | Password (optional with OAuth2) |
 | `MAIL_SMTP_<ID>_SECURE` | No | starttls | `starttls`, `tls`, or `plain` |
 | `MAIL_SMTP_<ID>_FROM_EMAIL` | No | = `_USER` | Sender address when it differs from the SMTP auth username (e.g. shared/group mailboxes) |
+| `MAIL_SMTP_<ID>_FROM_NAME` | No | unset | Display name for the From header, e.g. `Jane Doe` (non-ASCII allowed, max 200 characters) |
 
 ### OAuth2 (per account)
 

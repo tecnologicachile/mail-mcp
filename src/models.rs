@@ -333,8 +333,10 @@ pub struct GetAttachmentInput {
     /// Attachment filename to fetch (case-insensitive). Used when `part_id`
     /// is omitted.
     pub filename: Option<String>,
-    /// Directory to save the attachment into. Overrides the server default
-    /// (`MAIL_ATTACHMENT_DOWNLOAD_DIR`, else the system temp dir).
+    /// Subdirectory to save the attachment into. Must stay inside the server's
+    /// download directory (`MAIL_ATTACHMENT_DOWNLOAD_DIR`, else the system temp
+    /// dir): relative paths resolve under it, absolute paths must point inside
+    /// it, and `..` is rejected. Omit to save directly in the download directory.
     pub output_dir: Option<String>,
     /// Also return the raw bytes as base64 in the response, but only if the
     /// attachment is at most `max_inline_bytes`. Off by default to protect the

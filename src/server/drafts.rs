@@ -687,7 +687,7 @@ impl MailImapServer {
     /// account can send, otherwise the IMAP login.
     fn imap_draft_from(&self, account_id: &str) -> AppResult<String> {
         if let Some(smtp_config) = self.config.smtp_accounts.get(account_id) {
-            return Ok(smtp_config.effective_from().to_owned());
+            return Ok(smtp_config.sender_header());
         }
         Ok(self.config.get_account(account_id)?.user.clone())
     }
@@ -1226,6 +1226,40 @@ mod tests {
         assert_eq!(p.message_id.as_deref(), Some("<x@example.com>"));
     }
 
+    /// Issue #46: a draft rendered with a FROM_NAME display name still yields
+    /// the bare address as the SMTP envelope sender.
+    #[test]
+    fn display_name_from_keeps_the_bare_envelope_sender() {
+        let account = smtp::SmtpAccountConfig {
+            account_id: "default".to_owned(),
+            host: "smtp.example.com".to_owned(),
+            port: 587,
+            user: "me@example.com".to_owned(),
+            pass: None,
+            security: smtp::SmtpSecurity::Starttls,
+            auth_method: crate::config::AuthMethod::Password,
+            save_sent: None,
+            from_email: None,
+            from_name: Some("Łukasz Żółć".to_owned()),
+        };
+        let draft = smtp::render_draft(&smtp::EmailComposition {
+            from: account.sender_header(),
+            to: vec!["a@example.com".to_owned()],
+            cc: vec![],
+            bcc: vec![],
+            subject: "Hi".to_owned(),
+            body_text: Some("Body".to_owned()),
+            body_html: None,
+            reply_to: None,
+            in_reply_to: None,
+            references: None,
+            attachments: vec![],
+        })
+        .unwrap();
+        let p = prepare_draft_for_send(&draft.rfc822, DATE).unwrap();
+        assert_eq!(p.envelope_from, "me@example.com");
+    }
+
     #[test]
     fn strips_folded_multiline_bcc() {
         let p = prepared(
@@ -1504,6 +1538,7 @@ mod tests {
                 auth_method: crate::config::AuthMethod::Password,
                 save_sent: Some(true),
                 from_email: None,
+                from_name: None,
             },
         );
         config

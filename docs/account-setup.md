@@ -153,6 +153,7 @@ Each account uses a segment name (e.g., `DEFAULT`, `WORK`, `PERSONAL`):
 | `MAIL_SMTP_<SEG>_USER` | No | — | SMTP username (usually same as IMAP) |
 | `MAIL_SMTP_<SEG>_PASS` | No | — | SMTP password (*optional with OAuth2) |
 | `MAIL_SMTP_<SEG>_SECURE` | No | starttls | `starttls`, `tls`, or `plain` |
+| `MAIL_SMTP_<SEG>_FROM_NAME` | No | — | Display name shown with the sender address |
 | `MAIL_OAUTH2_<SEG>_PROVIDER` | No | — | `google` or `microsoft` |
 | `MAIL_OAUTH2_<SEG>_CLIENT_ID` | No | — | OAuth2 client ID |
 | `MAIL_OAUTH2_<SEG>_CLIENT_SECRET` | No | — | OAuth2 client secret (omit or use `none` for public clients) |

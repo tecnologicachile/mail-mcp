@@ -89,6 +89,11 @@ pub struct SmtpAccountConfig {
     /// mailboxes where auth uses a personal account but the From should be
     /// the group address).
     pub from_email: Option<String>,
+    /// Display name shown with the From address (`MAIL_SMTP_<ID>_FROM_NAME`).
+    ///
+    /// `None` = bare address, the previous behavior. Non-ASCII names are
+    /// RFC 2047 encoded by lettre when the message is serialized.
+    pub from_name: Option<String>,
 }
 
 impl SmtpAccountConfig {
@@ -99,6 +104,17 @@ impl SmtpAccountConfig {
     /// repeated at every call site (send, reply, reply-all, forward).
     pub fn effective_from(&self) -> &str {
         self.from_email.as_deref().unwrap_or(&self.user)
+    }
+
+    /// Value for the `From` header: `effective_from`, with `from_name` as the
+    /// display name when set. The name is quoted and escaped by lettre, so
+    /// commas, quotes and non-ASCII characters are safe.
+    pub fn sender_header(&self) -> String {
+        let address = self.effective_from();
+        match (&self.from_name, address.parse::<lettre::Address>()) {
+            (Some(name), Ok(address)) => Mailbox::new(Some(name.clone()), address).to_string(),
+            _ => address.to_owned(),
+        }
     }
 }
 
@@ -494,6 +510,73 @@ mod tests {
     #[test]
     fn smtp_security_parse_rejects_invalid() {
         assert!(SmtpSecurity::parse("invalid").is_err());
+    }
+
+    fn smtp_account(from_email: Option<&str>, from_name: Option<&str>) -> SmtpAccountConfig {
+        SmtpAccountConfig {
+            account_id: "default".to_owned(),
+            host: "smtp.example.com".to_owned(),
+            port: 587,
+            user: "login@example.com".to_owned(),
+            pass: None,
+            security: SmtpSecurity::Starttls,
+            auth_method: AuthMethod::Password,
+            save_sent: None,
+            from_email: from_email.map(str::to_owned),
+            from_name: from_name.map(str::to_owned),
+        }
+    }
+
+    fn compose_from(from: String) -> EmailComposition {
+        EmailComposition {
+            from,
+            to: vec!["a@example.com".to_owned()],
+            cc: vec![],
+            bcc: vec![],
+            subject: "Hi".to_owned(),
+            body_text: Some("Body".to_owned()),
+            body_html: None,
+            reply_to: None,
+            in_reply_to: None,
+            references: None,
+            attachments: vec![],
+        }
+    }
+
+    #[test]
+    fn sender_header_is_the_bare_address_without_a_name() {
+        assert_eq!(
+            smtp_account(None, None).sender_header(),
+            "login@example.com"
+        );
+        assert_eq!(
+            smtp_account(Some("team@example.com"), None).sender_header(),
+            "team@example.com"
+        );
+    }
+
+    /// Issue #46: an optional display name, including non-ASCII and
+    /// characters that need quoting, ends up in a valid From header.
+    #[test]
+    fn sender_header_carries_the_display_name() {
+        for name in ["Jane Doe", "Łukasz Żółć", "Doe, Jane \"JD\""] {
+            let account = smtp_account(Some("team@example.com"), Some(name));
+            let message = build_message(&compose_from(account.sender_header()), false).unwrap();
+            let raw = String::from_utf8(message.formatted()).unwrap();
+            let parsed = mailparse::parse_mail(raw.as_bytes()).unwrap();
+            let from = parsed
+                .headers
+                .iter()
+                .find(|h| h.get_key().eq_ignore_ascii_case("From"))
+                .unwrap();
+            let addrs = mailparse::addrparse_header(from).unwrap();
+            let Some(mailparse::MailAddr::Single(single)) = addrs.first() else {
+                panic!("{raw}");
+            };
+            assert_eq!(single.addr, "team@example.com", "{raw}");
+            assert_eq!(single.display_name.as_deref(), Some(name), "{raw}");
+            assert!(raw.is_ascii(), "From must be encoded: {raw}");
+        }
     }
 
     #[test]

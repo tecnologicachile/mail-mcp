@@ -227,6 +227,26 @@ This limits what the server itself reads. `content_base64` attachments are
 still accepted, so a model that can read files through *other* tools could
 still inline them — scope those tools separately.
 
+## Inbound Attachment Scope
+
+`imap_get_attachment` writes a decoded attachment to the server's disk. The
+bytes and the filename come from whoever sent the email, so the destination
+must not be up to the model: a prompt-injected model could otherwise save an
+attacker's file into an autostart or drop-in directory.
+
+- Files are written under `MAIL_ATTACHMENT_DOWNLOAD_DIR`, or the system temp
+  directory when it is unset. The server creates that directory if missing.
+- The tool's `output_dir` can only name a subdirectory of it. Relative values
+  resolve under it; absolute values must already point inside it; `..` is
+  rejected; symlinks are resolved before and after creating missing
+  directories, and any that lead outside are rejected.
+- The filename is the sanitized basename of the attachment, prefixed with the
+  message UID and part id, so it cannot replace a file with a fixed name such
+  as `.bashrc`. An existing symlink at the target path is refused.
+- The extension is kept so local tools can open the file. Do not point
+  `MAIL_ATTACHMENT_DOWNLOAD_DIR` at a directory that runs or loads what it
+  contains.
+
 ## Logging and Auditing
 
 ### Log Redaction
