@@ -88,7 +88,7 @@ async fn ews_request(
 </soap:Envelope>"#
     );
 
-    let client = reqwest::Client::new();
+    let client = crate::tls::http_client();
     let response = client
         .post(EWS_URL)
         .header("Content-Type", "text/xml")

@@ -156,6 +156,7 @@ The repository publishes GitHub Release archives/installers via cargo-dist.
 - `src/message_id.rs`: stable message id parse/encode logic.
 - `src/pagination.rs`: cursor storage and TTL/eviction behavior.
 - `src/server/drafts.rs`: draft tools and their IMAP/EWS/Graph routing.
+- `src/tls.rs`: TLS trust anchors (bundled roots plus opt-in extras) for IMAP, SMTP and HTTPS.
 
 ## Code Style Guidelines
 
@@ -291,6 +292,13 @@ The repository publishes GitHub Release archives/installers via cargo-dist.
   timeout, adds an update notice to the server instructions). `false` skips
   the request; hosts that pin the version (embedded launches) set it.
   Environment or `.env` only, like the transport keys; not a TOML field.
+- `MAIL_TLS_USE_NATIVE_CERTS` / `MAIL_TLS_CA_BUNDLE`: opt-in extra TLS roots
+  (OS store via `rustls-native-certs`, PEM file) on top of `webpki-roots`,
+  loaded once by `crate::tls::install` from `cli::load_server`. Every TLS
+  client must take its roots from `src/tls.rs` (`imap_client_config`,
+  `smtp_tls_parameters`, `http_client`); do not enable the lettre or reqwest
+  native-roots features, which would change the default trust for everyone.
+  Never add a setting that disables certificate verification.
 - `MAIL_IMAP_SEARCH_CONCURRENCY`: parallel IMAP connections used by
   `imap_search_all_mailboxes` (default `4`, clamped to `1..=8`). Each connection
   walks its share of the mailboxes with EXAMINE + UID SEARCH; providers cap

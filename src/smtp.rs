@@ -21,6 +21,7 @@ use lettre::address::Envelope;
 use lettre::message::header::ContentType;
 use lettre::message::{Mailbox, MessageBuilder, MultiPart, SinglePart};
 use lettre::transport::smtp::authentication::{Credentials, Mechanism};
+use lettre::transport::smtp::client::Tls;
 use lettre::{Address, AsyncSmtpTransport, AsyncTransport, Message, Tokio1Executor};
 use secrecy::{ExposeSecret, SecretString};
 
@@ -426,12 +427,15 @@ async fn build_transport(
     let timeout_duration = Duration::from_millis(connect_timeout_ms);
 
     let mut builder = match config.security {
+        // Same as `starttls_relay` / `relay`, with the TLS roots from
+        // `crate::tls` (bundled Mozilla roots plus any configured extras).
         SmtpSecurity::Starttls => {
-            AsyncSmtpTransport::<Tokio1Executor>::starttls_relay(&config.host)
-                .map_err(|e| AppError::Internal(format!("SMTP STARTTLS relay error: {e}")))?
+            AsyncSmtpTransport::<Tokio1Executor>::builder_dangerous(&config.host).tls(
+                Tls::Required(crate::tls::smtp_tls_parameters(&config.host)?),
+            )
         }
-        SmtpSecurity::Tls => AsyncSmtpTransport::<Tokio1Executor>::relay(&config.host)
-            .map_err(|e| AppError::Internal(format!("SMTP TLS relay error: {e}")))?,
+        SmtpSecurity::Tls => AsyncSmtpTransport::<Tokio1Executor>::builder_dangerous(&config.host)
+            .tls(Tls::Wrapper(crate::tls::smtp_tls_parameters(&config.host)?)),
         SmtpSecurity::Plain => {
             AsyncSmtpTransport::<Tokio1Executor>::builder_dangerous(&config.host)
         }

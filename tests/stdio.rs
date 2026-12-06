@@ -483,56 +483,85 @@ fn transport_still_comes_from_the_environment() {
 /// AUTHENTICATE XOAUTH2 and LOGIN (for example `OK done` or `NO ...`).
 /// The returned channel yields the decoded SASL and LOGIN lines it saw.
 fn fake_imap(auth_reply: &'static str) -> (u16, Receiver<Vec<String>>) {
-    use base64::Engine;
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("imap listener");
-    let port = listener.local_addr().expect("imap address").port();
+    listen_once(None, imap_session, auth_reply)
+}
+
+/// A connection the fake servers talk over: plain TCP or rustls.
+trait Stream: Read + Write {}
+impl<T: Read + Write> Stream for T {}
+
+/// Accept one connection (TLS when `tls` is set), run `session` on it and
+/// send what it saw. A failed TLS handshake ends the session early.
+fn listen_once(
+    tls: Option<std::sync::Arc<rustls::ServerConfig>>,
+    session: fn(Box<dyn Stream>, &'static str) -> Vec<String>,
+    auth_reply: &'static str,
+) -> (u16, Receiver<Vec<String>>) {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("listener");
+    let port = listener.local_addr().expect("address").port();
     let (sender, seen) = mpsc::channel();
     std::thread::spawn(move || {
-        let Ok((stream, _)) = listener.accept() else {
+        let Ok((tcp, _)) = listener.accept() else {
             return;
         };
-        let mut writer = stream.try_clone().expect("clone stream");
-        let mut reader = BufReader::new(stream);
-        let mut lines = Vec::new();
-        let _ = writer.write_all(b"* OK fake IMAP ready\r\n");
-        let mut line = String::new();
-        loop {
-            line.clear();
-            if reader.read_line(&mut line).unwrap_or(0) == 0 {
-                break;
-            }
-            let mut parts = line.trim_end().splitn(3, ' ');
-            let tag = parts.next().unwrap_or("*").to_owned();
-            let command = parts.next().unwrap_or("").to_ascii_uppercase();
-            let rest = parts.next().unwrap_or("").to_owned();
-            let reply = match command.as_str() {
-                "AUTHENTICATE" => {
-                    let _ = writer.write_all(b"+ \r\n");
-                    let mut sasl = String::new();
-                    let _ = reader.read_line(&mut sasl);
-                    let decoded = base64::engine::general_purpose::STANDARD
-                        .decode(sasl.trim())
-                        .unwrap_or_default();
-                    lines.push(format!("SASL {}", String::from_utf8_lossy(&decoded)));
-                    lines.push(format!("RAW {}", sasl.trim()));
-                    format!("{tag} {auth_reply}\r\n")
-                }
-                "LOGIN" => {
-                    lines.push(format!("LOGIN {rest}"));
-                    format!("{tag} {auth_reply}\r\n")
-                }
-                "CAPABILITY" => format!("* CAPABILITY IMAP4rev1 AUTH=XOAUTH2\r\n{tag} OK done\r\n"),
-                "LOGOUT" => format!("* BYE\r\n{tag} OK done\r\n"),
-                _ => format!("{tag} OK done\r\n"),
-            };
-            let _ = writer.write_all(reply.as_bytes());
-            if command == "LOGOUT" || (reply.contains(" NO ") && command != "CAPABILITY") {
-                break;
-            }
-        }
-        let _ = sender.send(lines);
+        let stream: Box<dyn Stream> = match tls {
+            None => Box::new(tcp),
+            Some(config) => Box::new(rustls::StreamOwned::new(
+                rustls::ServerConnection::new(config).expect("TLS session"),
+                tcp,
+            )),
+        };
+        let _ = sender.send(session(stream, auth_reply));
     });
     (port, seen)
+}
+
+fn reply(reader: &mut BufReader<Box<dyn Stream>>, text: &[u8]) {
+    let _ = reader.get_mut().write_all(text);
+    let _ = reader.get_mut().flush();
+}
+
+fn imap_session(stream: Box<dyn Stream>, auth_reply: &'static str) -> Vec<String> {
+    use base64::Engine;
+    let mut reader = BufReader::new(stream);
+    let mut lines = Vec::new();
+    reply(&mut reader, b"* OK fake IMAP ready\r\n");
+    let mut line = String::new();
+    loop {
+        line.clear();
+        if reader.read_line(&mut line).unwrap_or(0) == 0 {
+            break;
+        }
+        let mut parts = line.trim_end().splitn(3, ' ');
+        let tag = parts.next().unwrap_or("*").to_owned();
+        let command = parts.next().unwrap_or("").to_ascii_uppercase();
+        let rest = parts.next().unwrap_or("").to_owned();
+        let answer = match command.as_str() {
+            "AUTHENTICATE" => {
+                reply(&mut reader, b"+ \r\n");
+                let mut sasl = String::new();
+                let _ = reader.read_line(&mut sasl);
+                let decoded = base64::engine::general_purpose::STANDARD
+                    .decode(sasl.trim())
+                    .unwrap_or_default();
+                lines.push(format!("SASL {}", String::from_utf8_lossy(&decoded)));
+                lines.push(format!("RAW {}", sasl.trim()));
+                format!("{tag} {auth_reply}\r\n")
+            }
+            "LOGIN" => {
+                lines.push(format!("LOGIN {rest}"));
+                format!("{tag} {auth_reply}\r\n")
+            }
+            "CAPABILITY" => format!("* CAPABILITY IMAP4rev1 AUTH=XOAUTH2\r\n{tag} OK done\r\n"),
+            "LOGOUT" => format!("* BYE\r\n{tag} OK done\r\n"),
+            _ => format!("{tag} OK done\r\n"),
+        };
+        reply(&mut reader, answer.as_bytes());
+        if command == "LOGOUT" || (answer.contains(" NO ") && command != "CAPABILITY") {
+            break;
+        }
+    }
+    lines
 }
 
 /// Fail if any secret, or the raw base64 SASL line carrying it, is in `text`.
@@ -685,54 +714,51 @@ fn login_rejection_is_auth_failed_with_the_server_text() {
 /// Plaintext SMTP stand-in for one connection; `auth_reply` answers AUTH
 /// (for example `235 2.7.0 Accepted`). Yields the decoded XOAUTH2 strings.
 fn fake_smtp(auth_reply: &'static str) -> (u16, Receiver<Vec<String>>) {
+    listen_once(None, smtp_session, auth_reply)
+}
+
+fn smtp_session(stream: Box<dyn Stream>, auth_reply: &'static str) -> Vec<String> {
     use base64::Engine;
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("smtp listener");
-    let port = listener.local_addr().expect("smtp address").port();
-    let (sender, seen) = mpsc::channel();
-    std::thread::spawn(move || {
-        let Ok((stream, _)) = listener.accept() else {
-            return;
-        };
-        let mut writer = stream.try_clone().expect("clone stream");
-        let mut reader = BufReader::new(stream);
-        let mut lines = Vec::new();
-        let _ = writer.write_all(b"220 fake ESMTP\r\n");
-        let mut line = String::new();
-        loop {
-            line.clear();
-            if reader.read_line(&mut line).unwrap_or(0) == 0 {
-                break;
-            }
-            let upper = line.trim_end().to_ascii_uppercase();
-            let reply = if upper.starts_with("EHLO") {
-                "250-fake\r\n250 AUTH XOAUTH2\r\n".to_owned()
-            } else if upper.starts_with("AUTH XOAUTH2") {
-                let mut initial = line.trim_end()["AUTH XOAUTH2".len()..].trim().to_owned();
-                if initial.is_empty() {
-                    let _ = writer.write_all(b"334 \r\n");
-                    let mut next = String::new();
-                    let _ = reader.read_line(&mut next);
-                    initial = next.trim().to_owned();
-                }
-                let decoded = base64::engine::general_purpose::STANDARD
-                    .decode(&initial)
-                    .unwrap_or_default();
-                lines.push(format!("SASL {}", String::from_utf8_lossy(&decoded)));
-                lines.push(format!("RAW {initial}"));
-                format!("{auth_reply}\r\n")
-            } else if upper.starts_with("QUIT") {
-                "221 bye\r\n".to_owned()
-            } else {
-                "250 ok\r\n".to_owned()
-            };
-            let _ = writer.write_all(reply.as_bytes());
-            if upper.starts_with("QUIT") || reply.starts_with('5') {
-                break;
-            }
+    let mut reader = BufReader::new(stream);
+    let mut lines = Vec::new();
+    reply(&mut reader, b"220 fake ESMTP\r\n");
+    let mut line = String::new();
+    loop {
+        line.clear();
+        if reader.read_line(&mut line).unwrap_or(0) == 0 {
+            break;
         }
-        let _ = sender.send(lines);
-    });
-    (port, seen)
+        let upper = line.trim_end().to_ascii_uppercase();
+        let answer = if upper.starts_with("EHLO") {
+            "250-fake\r\n250 AUTH XOAUTH2 PLAIN LOGIN\r\n".to_owned()
+        } else if upper.starts_with("AUTH XOAUTH2") {
+            let mut initial = line.trim_end()["AUTH XOAUTH2".len()..].trim().to_owned();
+            if initial.is_empty() {
+                reply(&mut reader, b"334 \r\n");
+                let mut next = String::new();
+                let _ = reader.read_line(&mut next);
+                initial = next.trim().to_owned();
+            }
+            let decoded = base64::engine::general_purpose::STANDARD
+                .decode(&initial)
+                .unwrap_or_default();
+            lines.push(format!("SASL {}", String::from_utf8_lossy(&decoded)));
+            lines.push(format!("RAW {initial}"));
+            format!("{auth_reply}\r\n")
+        } else if upper.starts_with("AUTH PLAIN") {
+            lines.push("AUTH PLAIN".to_owned());
+            format!("{auth_reply}\r\n")
+        } else if upper.starts_with("QUIT") {
+            "221 bye\r\n".to_owned()
+        } else {
+            "250 ok\r\n".to_owned()
+        };
+        reply(&mut reader, answer.as_bytes());
+        if upper.starts_with("QUIT") || answer.starts_with('5') {
+            break;
+        }
+    }
+    lines
 }
 
 /// Run `smtp_verify_account` for account `work` with a host-managed token.
@@ -833,4 +859,179 @@ fn attachment_output_dir_outside_the_download_dir_is_rejected() {
     session.finish();
     assert!(!autostart.exists(), "nothing may be created outside");
     assert!(!dirs.work.path().join("escape").exists());
+}
+
+/// A server certificate the bundled Mozilla roots do not know, the rustls
+/// configuration that serves it, and the PEM file a client must trust.
+struct TlsFixture {
+    dir: TempDir,
+    server: std::sync::Arc<rustls::ServerConfig>,
+}
+
+impl TlsFixture {
+    /// Leaf for 127.0.0.1 signed by a private CA; `ca.pem` holds the CA.
+    /// With `self_signed`, the leaf signs itself and `ca.pem` holds the leaf.
+    fn new(self_signed: bool) -> Self {
+        let dir = TempDir::new().expect("tls dir");
+        let leaf_key = rcgen::KeyPair::generate().expect("leaf key");
+        let leaf_params =
+            rcgen::CertificateParams::new(vec!["127.0.0.1".to_owned()]).expect("leaf params");
+        let (leaf, trusted) = if self_signed {
+            let leaf = leaf_params
+                .self_signed(&leaf_key)
+                .expect("self-signed leaf");
+            let pem = leaf.pem();
+            (leaf, pem)
+        } else {
+            let ca_key = rcgen::KeyPair::generate().expect("ca key");
+            let mut ca_params = rcgen::CertificateParams::new(Vec::<String>::new()).expect("ca");
+            ca_params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+            ca_params
+                .distinguished_name
+                .push(rcgen::DnType::CommonName, "mail-mcp test CA");
+            let ca = ca_params.self_signed(&ca_key).expect("ca cert");
+            let issuer = rcgen::Issuer::new(ca_params, ca_key);
+            let leaf = leaf_params
+                .signed_by(&leaf_key, &issuer)
+                .expect("signed leaf");
+            (leaf, ca.pem())
+        };
+        fs::write(dir.path().join("ca.pem"), trusted).expect("write ca.pem");
+        let key = rustls::pki_types::PrivateKeyDer::Pkcs8(leaf_key.serialize_der().into());
+        let server = rustls::ServerConfig::builder_with_provider(std::sync::Arc::new(
+            rustls::crypto::ring::default_provider(),
+        ))
+        .with_safe_default_protocol_versions()
+        .expect("protocol versions")
+        .with_no_client_auth()
+        .with_single_cert(vec![leaf.der().clone()], key)
+        .expect("server certificate");
+        Self {
+            dir,
+            server: std::sync::Arc::new(server),
+        }
+    }
+
+    fn bundle(&self) -> String {
+        self.dir
+            .path()
+            .join("ca.pem")
+            .to_str()
+            .expect("utf-8 path")
+            .to_owned()
+    }
+}
+
+/// `imap_verify_account` against a TLS server, optionally trusting `bundle`.
+fn verify_imaps(fixture: &TlsFixture, bundle: Option<String>) -> Value {
+    let (port, _seen) = listen_once(
+        Some(fixture.server.clone()),
+        imap_session,
+        "OK LOGIN completed",
+    );
+    let mut env = embedded_env(&port.to_string());
+    env.retain(|(key, _)| *key != "MAIL_IMAP_WORK_SECURE" && *key != "RUST_LOG");
+    env.push(("MAIL_IMAP_WORK_SECURE", "true".to_owned()));
+    env.push(("MAIL_IMAP_WORK_PASS", "imap-test-pass".to_owned()));
+    if let Some(bundle) = bundle {
+        env.push(("MAIL_TLS_CA_BUNDLE", bundle));
+    }
+    verify_work_account(&env).0
+}
+
+#[test]
+fn ca_bundle_extends_imap_tls_trust() {
+    let fixture = TlsFixture::new(false);
+    let envelope = verify_imaps(&fixture, None);
+    assert_eq!(envelope["data"]["ok"], json!(false), "{envelope}");
+    let message = envelope["data"]["issues"][0]["message"]
+        .as_str()
+        .expect("issue message");
+    assert!(message.contains("UnknownIssuer"), "{message}");
+
+    let envelope = verify_imaps(&fixture, Some(fixture.bundle()));
+    assert_eq!(envelope["data"]["ok"], json!(true), "{envelope}");
+}
+
+/// A self-signed end-entity certificate (no CA flag) can be trusted as is.
+#[test]
+fn self_signed_imap_certificate_can_be_trusted_directly() {
+    let fixture = TlsFixture::new(true);
+    let envelope = verify_imaps(&fixture, None);
+    assert_eq!(envelope["data"]["ok"], json!(false), "{envelope}");
+    let envelope = verify_imaps(&fixture, Some(fixture.bundle()));
+    assert_eq!(envelope["data"]["ok"], json!(true), "{envelope}");
+}
+
+#[test]
+fn ca_bundle_extends_smtp_tls_trust() {
+    let fixture = TlsFixture::new(false);
+    for (bundle, trusted) in [(None, false), (Some(fixture.bundle()), true)] {
+        let (port, seen) = listen_once(
+            Some(fixture.server.clone()),
+            smtp_session,
+            "235 2.7.0 Accepted",
+        );
+        let dirs = Dirs::without_config();
+        let port = port.to_string();
+        let mut env: Vec<(&str, &str)> = vec![
+            ("MAIL_CONFIG_FILE", "none"),
+            ("MAIL_DOTENV", "false"),
+            ("MAIL_UPDATE_CHECK", "false"),
+            ("MAIL_SMTP_WORK_HOST", "127.0.0.1"),
+            ("MAIL_SMTP_WORK_PORT", &port),
+            ("MAIL_SMTP_WORK_SECURE", "tls"),
+            ("MAIL_SMTP_WORK_USER", "user@example.invalid"),
+            ("MAIL_SMTP_WORK_PASS", "smtp-test-pass"),
+            ("MAIL_IMAP_WORK_HOST", "imap.example.invalid"),
+            ("MAIL_IMAP_WORK_USER", "user@example.invalid"),
+            ("MAIL_IMAP_WORK_PASS", "unused"),
+        ];
+        if let Some(bundle) = &bundle {
+            env.push(("MAIL_TLS_CA_BUNDLE", bundle));
+        }
+        let mut session = Session::start(server(&dirs, &env));
+        session.initialize();
+        let response = session.response(
+            3,
+            "tools/call",
+            json!({"name": "smtp_verify_account", "arguments": {"account_id": "work"}}),
+        );
+        session.finish();
+        let lines = seen.recv_timeout(TIMEOUT).unwrap_or_default();
+        if trusted {
+            assert!(response.get("error").is_none(), "{response}");
+            assert_eq!(lines, vec!["AUTH PLAIN".to_owned()], "{response}");
+        } else {
+            let text = response.to_string();
+            assert!(text.contains("UnknownIssuer"), "{text}");
+            assert!(lines.is_empty(), "{lines:?}");
+        }
+    }
+}
+
+#[test]
+fn unusable_ca_bundle_is_rejected_at_startup() {
+    let dirs = Dirs::without_config();
+    let missing = dirs.work.path().join("missing-ca.pem");
+    let missing = missing.to_str().expect("utf-8 path");
+    let output = server(
+        &dirs,
+        &[
+            ("MAIL_CONFIG_FILE", "none"),
+            ("MAIL_UPDATE_CHECK", "false"),
+            ("MAIL_TLS_CA_BUNDLE", missing),
+            ("MAIL_IMAP_ENVACCT_HOST", "imap.example.invalid"),
+            ("MAIL_IMAP_ENVACCT_USER", "env@example.invalid"),
+            ("MAIL_IMAP_ENVACCT_PASS", "env-secret"),
+        ],
+    )
+    .stdin(Stdio::null())
+    .output()
+    .expect("run mail-mcp");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!output.status.success(), "startup should fail");
+    assert!(output.stdout.is_empty(), "stdout must stay empty");
+    assert!(stderr.contains("MAIL_TLS_CA_BUNDLE"), "{stderr}");
+    assert!(stderr.contains("missing-ca.pem"), "{stderr}");
 }

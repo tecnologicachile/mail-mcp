@@ -39,6 +39,8 @@ const INITIAL_CONFIG: &str = "\
 # search_concurrency = 4
 # attachment_download_dir stays unset and downloads use the system temp directory
 # attachment_upload_dir stays unset and does not restrict attachment paths
+# tls_use_native_certs = false
+# tls_ca_bundle stays unset; only the bundled Mozilla roots are trusted
 
 [accounts]
 ";

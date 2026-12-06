@@ -22,6 +22,11 @@ MAIL_IMAP_<ACCOUNT>_PORT=993   # IMAPS (implicit TLS)
 - Hostname verification is performed
 - Connection failures occur if certificates cannot be validated
 - STARTTLS is not supported; use implicit TLS (IMAPS) on port 993
+- Trusted roots are the Mozilla set bundled into the binary. The opt-in
+  `MAIL_TLS_USE_NATIVE_CERTS` (operating system store) and
+  `MAIL_TLS_CA_BUNDLE` (PEM file) add roots for corporate TLS inspection or
+  private-CA servers; nothing disables verification. See
+  [Custom CA and OS Trust Store](advanced-configuration.md#custom-ca-and-os-trust-store).
 
 ## Password Secrecy
 

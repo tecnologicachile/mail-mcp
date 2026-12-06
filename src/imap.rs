@@ -5,15 +5,12 @@
 
 use std::borrow::Cow;
 use std::pin::Pin;
-use std::sync::Arc;
 use std::task::{Context, Poll};
 use std::time::Duration;
 
 use async_imap::types::{Fetch, Flag};
 use async_imap::{Client, Session};
 use futures::TryStreamExt;
-use rustls::ClientConfig;
-use rustls::RootCertStore;
 use rustls_pki_types::ServerName;
 use secrecy::ExposeSecret;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
@@ -188,12 +185,7 @@ pub async fn connect_authenticated(
     .and_then(|r| r.map_err(|e| AppError::Internal(format!("tcp connect failed: {e}"))))?;
 
     let mut client = if account.secure {
-        let mut roots = RootCertStore::empty();
-        roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-        let tls_config = ClientConfig::builder()
-            .with_root_certificates(roots)
-            .with_no_client_auth();
-        let connector = TlsConnector::from(Arc::new(tls_config));
+        let connector = TlsConnector::from(crate::tls::imap_client_config());
 
         let server_name = ServerName::try_from(account.host.clone())
             .map_err(|_| AppError::InvalidInput("invalid IMAP host for TLS SNI".to_owned()))?;
@@ -1574,6 +1566,7 @@ mod tests {
             attachment_download_dir: None,
             attachment_upload_dir: None,
             oauth2_token_store: None,
+            tls_trust: Default::default(),
         }
     }
 
@@ -1603,6 +1596,7 @@ mod tests {
             attachment_download_dir: None,
             attachment_upload_dir: None,
             oauth2_token_store: None,
+            tls_trust: Default::default(),
         }
     }
 

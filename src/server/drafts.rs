@@ -1363,6 +1363,7 @@ mod tests {
             attachment_download_dir: None,
             attachment_upload_dir: None,
             oauth2_token_store: None,
+            tls_trust: Default::default(),
         }
     }
 

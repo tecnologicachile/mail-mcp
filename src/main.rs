@@ -41,6 +41,7 @@ mod oauth2;
 mod pagination;
 mod server;
 mod smtp;
+mod tls;
 
 use rmcp::ServiceExt;
 use rmcp::transport::stdio;
@@ -121,7 +122,7 @@ async fn check_for_updates() -> Option<String> {
     let url = "https://api.github.com/repos/tecnologicachile/mail-mcp/releases/latest";
 
     let result = tokio::time::timeout(std::time::Duration::from_secs(2), async {
-        let client = reqwest::Client::new();
+        let client = tls::http_client();
         let resp = client
             .get(url)
             .header("User-Agent", "mail-mcp")

@@ -444,7 +444,7 @@ pub async fn send_email(
     params: &GraphEmailParams,
 ) -> AppResult<()> {
     let access_token = token_manager.get_access_token(account_id).await?;
-    let client = reqwest::Client::new();
+    let client = crate::tls::http_client();
 
     // If in_reply_to is provided, try the reply flow for proper threading
     if let Some(ref irt) = params.in_reply_to {
@@ -703,7 +703,7 @@ pub async fn create_draft(
     params: &GraphEmailParams,
 ) -> AppResult<String> {
     let access_token = token_manager.get_access_token(account_id).await?;
-    let client = reqwest::Client::new();
+    let client = crate::tls::http_client();
 
     if let Some(ref irt) = params.in_reply_to
         && let Some(original) = find_message_by_internet_id(&client, &access_token, irt).await?
@@ -755,7 +755,7 @@ pub async fn create_draft(
 /// Whether the message `id` is a draft. Unknown ids are `NotFound`.
 pub async fn is_draft(token_manager: &TokenManager, account_id: &str, id: &str) -> AppResult<bool> {
     let access_token = token_manager.get_access_token(account_id).await?;
-    let client = reqwest::Client::new();
+    let client = crate::tls::http_client();
     let response = client
         .get(format!(
             "{GRAPH_API_BASE}/me/messages/{}?$select=isDraft",
@@ -777,7 +777,7 @@ pub async fn is_draft(token_manager: &TokenManager, account_id: &str, id: &str) 
 /// Send the draft `id`; Graph files it in Sent Items.
 pub async fn send_draft(token_manager: &TokenManager, account_id: &str, id: &str) -> AppResult<()> {
     let access_token = token_manager.get_access_token(account_id).await?;
-    let client = reqwest::Client::new();
+    let client = crate::tls::http_client();
     post_send(&client, &access_token, &urlencoding::encode(id)).await
 }
 
@@ -788,7 +788,7 @@ pub async fn delete_message(
     id: &str,
 ) -> AppResult<()> {
     let access_token = token_manager.get_access_token(account_id).await?;
-    let client = reqwest::Client::new();
+    let client = crate::tls::http_client();
     delete_by_id(&client, &access_token, id).await
 }
 
@@ -799,7 +799,7 @@ pub async fn list_drafts(
     top: usize,
 ) -> AppResult<Vec<GraphDraftSummary>> {
     let access_token = token_manager.get_access_token(account_id).await?;
-    let client = reqwest::Client::new();
+    let client = crate::tls::http_client();
     let response = client
         .get(format!(
             "{GRAPH_API_BASE}/me/mailFolders/drafts/messages?$top={top}\

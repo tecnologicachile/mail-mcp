@@ -472,6 +472,8 @@ Server-wide:
 - `MAIL_IMAP_MAX_MAILBOXES` (default `200`, clamped to `1..=10000`): cap for `imap_list_mailboxes`
 - `MAIL_IMAP_SEARCH_CONCURRENCY` (default `4`, clamped to `1..=8`): parallel connections for `imap_search_all_mailboxes`
 - `MAIL_OAUTH2_TOKEN_STORE` (default unset): file path where rotated OAuth2 refresh tokens are persisted; see `docs/advanced-configuration.md#oauth2-token-store`
+- `MAIL_TLS_USE_NATIVE_CERTS` (default `false`): also trust the operating system certificate store for IMAP, SMTP and HTTPS
+- `MAIL_TLS_CA_BUNDLE` (default unset): PEM file with extra root certificates; an unreadable or empty file fails startup. Both settings add to the bundled Mozilla roots and never disable verification; see `docs/advanced-configuration.md#custom-ca-and-os-trust-store`
 - `MAIL_ATTACHMENT_DOWNLOAD_DIR` (default: system temp dir): where `imap_get_attachment` saves files. Its `output_dir` argument may only name a subdirectory: relative paths resolve under the download dir, absolute paths must point inside it, and `..` or symlinks leaving it fail with `invalid_input`
 
 Transport (see `docs/advanced-configuration.md#remote-http-transport`):

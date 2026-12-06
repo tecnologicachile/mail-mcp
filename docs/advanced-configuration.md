@@ -258,6 +258,8 @@ be supplied by their corresponding process environment variable instead.
 | `attachment_download_dir` | string | Unset; downloads use the system temp directory. The tool's `output_dir` can only pick a subdirectory inside it | `MAIL_ATTACHMENT_DOWNLOAD_DIR` |
 | `attachment_upload_dir` | string | Unset; any readable outbound attachment path is allowed | `MAIL_ATTACHMENT_UPLOAD_DIR` |
 | `oauth2_token_store` | string | Unset; rotated OAuth2 refresh tokens stay in memory | `MAIL_OAUTH2_TOKEN_STORE` |
+| `tls_use_native_certs` | boolean | `false`; also trust the operating system certificate store | `MAIL_TLS_USE_NATIVE_CERTS` |
+| `tls_ca_bundle` | string | Unset; PEM file with extra root certificates | `MAIL_TLS_CA_BUNDLE` |
 
 `MAIL_SMTP_TIMEOUT_MS` is the legacy environment name for the send timeout.
 An explicit `MAIL_SMTP_SEND_TIMEOUT_MS` wins; otherwise the legacy process
@@ -691,6 +693,43 @@ rotated tokens.
   each other's entries.
 - Under systemd with `ProtectSystem=strict`, the directory must be writable,
   e.g. `StateDirectory=mail-mcp` or `ReadWritePaths=`.
+
+## Custom CA and OS Trust Store
+
+By default every TLS connection (IMAP, SMTP, and the HTTPS calls to
+Microsoft Graph, EWS, OAuth2 token endpoints and the GitHub update check)
+trusts the Mozilla root set bundled into the binary, nothing else. Behind a
+corporate proxy that inspects TLS, or against a server with a private-CA
+certificate, connections then fail with `invalid peer certificate:
+UnknownIssuer`. Two opt-in settings add roots on top of the bundled set:
+
+```bash
+MAIL_TLS_USE_NATIVE_CERTS=true             # default: false
+MAIL_TLS_CA_BUNDLE=/etc/mail-mcp/ca.pem    # default: unset
+```
+
+- `MAIL_TLS_USE_NATIVE_CERTS=true` also trusts the operating system store:
+  the Windows certificate store, the macOS keychain, or the system bundle on
+  Linux. A corporate root CA pushed to workstations is usually already there.
+  When `SSL_CERT_FILE` or `SSL_CERT_DIR` is set, those are read instead of
+  the platform store. Problems reading the store are logged as warnings and
+  the bundled roots still apply.
+- `MAIL_TLS_CA_BUNDLE` points to a PEM file with one or more certificates.
+  Startup fails if the file cannot be read, holds no certificate, or holds
+  one that cannot be used as a root.
+- Both only add trust anchors. Certificate and hostname verification stay on,
+  and there is no setting to turn them off.
+- A self-signed server certificate can go in the bundle as is when it is an
+  end-entity certificate. One marked as a CA (`CA:TRUE`, what
+  `openssl req -x509` produces by default) is rejected by rustls with
+  `CaUsedAsEndEntity`: trust the CA that issued it, or reissue the server
+  certificate without the CA flag.
+- The roots apply to every account; they are read once at startup.
+- The Docker image (`scratch`) has no OS store, so `MAIL_TLS_USE_NATIVE_CERTS`
+  finds nothing there. Mount the CA file and set `MAIL_TLS_CA_BUNDLE`.
+
+In a TOML config file the settings are `tls_use_native_certs` and
+`tls_ca_bundle` under `[settings]`.
 
 ## Docker-Specific Configuration
 

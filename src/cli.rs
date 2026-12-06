@@ -490,7 +490,10 @@ fn checked_update_check(values: &Settings) -> Result<bool, CliFailure> {
 
 fn load_server(values: &Settings, hint_if_empty: bool) -> Result<ServerConfig, CliFailure> {
     match ServerConfig::load(values) {
-        Ok(config) => Ok(config),
+        Ok(config) => {
+            crate::tls::install(&config.tls_trust).map_err(app_failure)?;
+            Ok(config)
+        }
         Err(err) => {
             let mut message = public_text(&err.to_string());
             if hint_if_empty && !has_account_keys(values) {

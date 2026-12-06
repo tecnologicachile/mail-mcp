@@ -168,7 +168,7 @@ impl TokenManager {
             rotated: Arc::new(Mutex::new(rotated)),
             store,
             kind,
-            http: reqwest::Client::new(),
+            http: crate::tls::http_client(),
         }
     }
 

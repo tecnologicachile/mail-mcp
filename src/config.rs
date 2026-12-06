@@ -123,6 +123,19 @@ pub struct ServerConfig {
     /// (`MAIL_OAUTH2_TOKEN_STORE`). `None` = rotated tokens live in memory
     /// only and the env token is used again after a restart.
     pub oauth2_token_store: Option<PathBuf>,
+    /// Extra TLS roots (`MAIL_TLS_USE_NATIVE_CERTS`, `MAIL_TLS_CA_BUNDLE`),
+    /// added to the bundled Mozilla roots by [`crate::tls::install`].
+    pub tls_trust: TlsTrustConfig,
+}
+
+/// Opt-in TLS trust anchors on top of the bundled Mozilla roots. Both unset
+/// (the default) keeps the bundled roots only.
+#[derive(Debug, Clone, Default)]
+pub struct TlsTrustConfig {
+    /// Also trust the operating system store (`MAIL_TLS_USE_NATIVE_CERTS`).
+    pub use_native_certs: bool,
+    /// PEM file with extra roots (`MAIL_TLS_CA_BUNDLE`).
+    pub ca_bundle: Option<PathBuf>,
 }
 
 impl ServerConfig {
@@ -230,6 +243,14 @@ impl ServerConfig {
                 .map(|path| path.trim())
                 .filter(|path| !path.is_empty())
                 .map(PathBuf::from),
+            tls_trust: TlsTrustConfig {
+                use_native_certs: parse_bool_setting(settings, "MAIL_TLS_USE_NATIVE_CERTS", false)?,
+                ca_bundle: settings
+                    .get("MAIL_TLS_CA_BUNDLE")
+                    .map(|path| path.trim())
+                    .filter(|path| !path.is_empty())
+                    .map(PathBuf::from),
+            },
         })
     }
 
@@ -875,6 +896,7 @@ mod tests {
             attachment_download_dir: None,
             attachment_upload_dir: None,
             oauth2_token_store: None,
+            tls_trust: Default::default(),
         }
     }
 

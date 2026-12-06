@@ -1,6 +1,6 @@
 [package]
 name = "mail-mcp"
-version = "0.7.4"
+version = "0.7.5"
 edition = "2024"
 rust-version = "1.89"
 license = "MIT"
@@ -45,6 +45,7 @@ toml_edit = "0.25.17"
 clap = { version = "4.6.7", features = ["derive"] }
 dialoguer = { version = "0.12.0", default-features = false, features = ["password"] }
 tempfile = "3.27.0"
+rustls-native-certs = "0.8"
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
@@ -53,3 +54,6 @@ libc = "0.2"
 [profile.dist]
 inherits = "release"
 lto = "thin"
+
+[dev-dependencies]
+rcgen = { version = "0.14.11", default-features = false, features = ["ring", "pem"] }

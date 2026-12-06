@@ -15,6 +15,21 @@
 
 Most email MCP servers only do IMAP reads. This one does **everything**: read, search, send, reply, forward, bulk operations, Microsoft Graph API, and Exchange Web Services — with real OAuth2, multi-account, and multi-provider support. Written in Rust for speed and safety.
 
+## What's New in v0.7.5
+
+- **Custom CA and OS trust store for TLS (#15).** Corporate proxies that
+  inspect TLS and servers with a private-CA certificate failed with
+  `UnknownIssuer`, because only the bundled Mozilla roots were trusted.
+  `MAIL_TLS_USE_NATIVE_CERTS=true` adds the operating system store and
+  `MAIL_TLS_CA_BUNDLE` adds roots from a PEM file, for IMAP, SMTP and the
+  HTTPS calls (Graph, EWS, OAuth2). Both only add trust anchors; verification
+  stays on. Nothing changes when they are unset. See
+  [Custom CA and OS trust store](docs/advanced-configuration.md#custom-ca-and-os-trust-store).
+- **Security: lettre 0.11.25.** Fixes six lettre advisories
+  (RUSTSEC-2026-0560 to 0565), including SMTP reply injection after STARTTLS
+  by a man-in-the-middle and SMTP command injection through bare CR or LF in
+  a message body. `url` is updated to 2.5.9 (RUSTSEC-2026-0592).
+
 ## What's New in v0.7.4
 
 - **Security: `imap_get_attachment` can no longer write outside the download
@@ -971,6 +986,8 @@ see the [TOML configuration reference](docs/advanced-configuration.md#toml-confi
 | `MAIL_IMAP_MAX_MAILBOXES` | 200 | Max mailboxes `imap_list_mailboxes` returns (1–10000); the response reports `total` and `truncated` |
 | `MAIL_IMAP_SEARCH_CONCURRENCY` | 4 | Parallel IMAP connections for `imap_search_all_mailboxes` (1–8) |
 | `MAIL_OAUTH2_TOKEN_STORE` | _(unset)_ | File where rotated OAuth2 refresh tokens are saved so they survive a restart (see [OAuth2 token store](docs/advanced-configuration.md#oauth2-token-store)) |
+| `MAIL_TLS_USE_NATIVE_CERTS` | false | Also trust the operating system certificate store, e.g. for a corporate proxy that inspects TLS (see [Custom CA and OS trust store](docs/advanced-configuration.md#custom-ca-and-os-trust-store)) |
+| `MAIL_TLS_CA_BUNDLE` | _(unset)_ | PEM file with extra root certificates, added to the bundled Mozilla roots |
 | `MAIL_MCP_TRANSPORT` | stdio | `stdio`, or `http` to serve MCP streamable HTTP (see [Remote HTTP transport](docs/advanced-configuration.md#remote-http-transport)) |
 | `MAIL_MCP_HTTP_HOST` | 127.0.0.1 | HTTP bind address (IP literal) |
 | `MAIL_MCP_HTTP_PORT` | 8000 | HTTP bind port |
