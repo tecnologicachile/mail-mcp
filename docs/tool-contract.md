@@ -403,6 +403,21 @@ Output `data`: `status` (`ok|partial`), `issues`, `account_id`, `backend`, `draf
 Output `data`: `status`, `issues`, `account_id`, `backend`, `draft_id` (new), `previous_draft_id`, `previous_draft_removed`, `message_id`.
 
 `draft_send` input: `account_id`, `draft_id`.
+- When `MAIL_DRAFT_SEND_LEDGER` is configured on Unix, before any provider operation, the first send attempt durably claims the
+  logical `(account, backend, canonical draft id)` identity in the ledger at
+  `MAIL_DRAFT_SEND_LEDGER`. Concurrent calls, separate processes using the
+  same local ledger, restarts, cancellation, ambiguous provider outcomes, and
+  post-send cleanup failures cannot claim that identity again. There is no
+  automatic retry, removal, or expiry.
+- With protection enabled, `draft_send` fails closed when the
+  pre-provisioned private ledger file or directory is absent or unavailable,
+  the ledger is corrupt/full, its durable append fails, or its exclusive lock
+  is contended. The server never creates a missing ledger file. Other tools,
+  including read-only tools, do not access it.
+- The bounded append-only ledger contains only lowercase SHA-256 claim keys,
+  never recipients, subject, body, credentials, or provider message content.
+  See `docs/advanced-configuration.md#durable-draft-send-attempt-ledger` for
+  provisioning, identity limitations, and manual reconciliation.
 - IMAP: sends the stored bytes through SMTP with `Bcc` removed and `Date` refreshed (envelope from `From`, `To`, `Cc`, `Bcc`), archives them to Sent when `should_save_sent` applies, then removes the draft. Failures after the message is sent are reported in `issues` (`status: partial`), never raised, so the caller does not send twice.
 - EWS: `SendItem`, saved to Sent Items. Graph: `/send`, filed in Sent Items.
 
@@ -466,6 +481,7 @@ Server-wide:
 
 - `MAIL_IMAP_WRITE_ENABLED` (default `false`)
 - `MAIL_DRAFTS_ENABLED` (default `false`): enables the draft tools; `draft_send` also needs `MAIL_SMTP_WRITE_ENABLED`
+- `MAIL_DRAFT_SEND_LEDGER` (default unset): optional absolute path on Unix to an existing operator-provisioned private attempt ledger; unset preserves existing send behavior
 - `MAIL_IMAP_CONNECT_TIMEOUT_MS` (default `30000`)
 - `MAIL_IMAP_GREETING_TIMEOUT_MS` (default `15000`)
 - `MAIL_IMAP_SOCKET_TIMEOUT_MS` (default `300000`)

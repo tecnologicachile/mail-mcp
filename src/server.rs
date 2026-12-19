@@ -63,6 +63,8 @@ pub struct MailImapServer {
     config: Arc<ServerConfig>,
     /// Cursor store for search pagination (protected by mutex)
     cursors: Arc<Mutex<CursorStore>>,
+    /// Durable claims that prevent duplicate sends of the same logical draft
+    draft_send_claims: Arc<drafts::DraftSendClaims>,
     /// OAuth2 token manager for IMAP/SMTP (present when any account uses OAuth2)
     token_manager: Option<Arc<crate::oauth2::TokenManager>>,
     /// OAuth2 token manager for Graph API (separate scopes from IMAP)
@@ -81,6 +83,18 @@ impl MailImapServer {
     ///
     /// Initializes cursor store with configured TTL and max entries.
     pub fn new(config: ServerConfig, update_notice: Option<String>) -> Self {
+        let draft_send_claims = match config.draft_send_ledger.clone() {
+            Some(path) => drafts::DraftSendClaims::persistent(Some(path)),
+            None => drafts::DraftSendClaims::disabled(),
+        };
+        Self::new_with_claims(config, update_notice, draft_send_claims)
+    }
+
+    fn new_with_claims(
+        config: ServerConfig,
+        update_notice: Option<String>,
+        draft_send_claims: drafts::DraftSendClaims,
+    ) -> Self {
         let cursor_store = CursorStore::new(config.cursor_ttl_seconds, config.cursor_max_entries);
         let token_store = config
             .oauth2_token_store
@@ -116,12 +130,19 @@ impl MailImapServer {
         Self {
             config: Arc::new(config),
             cursors: Arc::new(Mutex::new(cursor_store)),
+            draft_send_claims: Arc::new(draft_send_claims),
             token_manager,
             graph_token_manager,
             ews_token_manager,
             update_notice,
             tool_router: Self::tool_router(),
         }
+    }
+
+    /// Construct a server with instance-local claims for isolated unit tests.
+    #[cfg(test)]
+    pub(crate) fn new_for_test(config: ServerConfig, update_notice: Option<String>) -> Self {
+        Self::new_with_claims(config, update_notice, drafts::DraftSendClaims::in_memory())
     }
 
     /// Tool: List all configured accounts with their capabilities
