@@ -95,6 +95,9 @@ pub struct ServerConfig {
     /// prepare drafts without being able to move or delete other mail.
     /// Sending a draft additionally requires `smtp_write_enabled`.
     pub drafts_enabled: bool,
+    /// Absolute path to the durable, append-only draft-send attempt ledger.
+    /// Opt-in protection for `draft_send`; other draft tools do not use it.
+    pub draft_send_ledger: Option<PathBuf>,
     /// TCP connection timeout in milliseconds
     pub connect_timeout_ms: u64,
     /// IMAP greeting/TLS handshake timeout in milliseconds
@@ -205,6 +208,9 @@ impl ServerConfig {
             ),
             write_enabled: parse_bool_setting(settings, "MAIL_IMAP_WRITE_ENABLED", false)?,
             drafts_enabled: parse_bool_setting(settings, "MAIL_DRAFTS_ENABLED", false)?,
+            draft_send_ledger: parse_draft_send_ledger(
+                settings.get("MAIL_DRAFT_SEND_LEDGER").map(String::as_str),
+            )?,
             connect_timeout_ms: parse_u64_setting(
                 settings,
                 "MAIL_IMAP_CONNECT_TIMEOUT_MS",
@@ -737,6 +743,24 @@ fn parse_upload_dir(value: Option<&str>) -> AppResult<Option<PathBuf>> {
     Ok(Some(dir))
 }
 
+fn parse_draft_send_ledger(value: Option<&str>) -> AppResult<Option<PathBuf>> {
+    let Some(value) = value.map(str::trim).filter(|value| !value.is_empty()) else {
+        return Ok(None);
+    };
+    let path = PathBuf::from(value);
+    if !path.is_absolute() {
+        return Err(AppError::invalid(
+            "MAIL_DRAFT_SEND_LEDGER must be an absolute path",
+        ));
+    }
+    if cfg!(not(unix)) {
+        return Err(AppError::invalid(
+            "MAIL_DRAFT_SEND_LEDGER is currently supported only on Unix",
+        ));
+    }
+    Ok(Some(path))
+}
+
 pub(crate) fn parse_bool_value(value: &str) -> Option<bool> {
     match value.trim().to_ascii_lowercase().as_str() {
         "1" | "true" | "yes" | "y" | "on" => Some(true),
@@ -842,11 +866,26 @@ fn resolve_smtp_send_timeout(new_var: Option<u64>, legacy_var: Option<u64>) -> u
 mod tests {
     use super::{
         AuthMethod, DEFAULT_MAX_MAILBOXES, MAX_MAILBOXES_LIMIT, ServerConfig, clamp_max_mailboxes,
-        is_valid_email, parse_bool_value, parse_upload_dir, provider_auto_saves_sent,
-        resolve_smtp_send_timeout,
+        is_valid_email, parse_bool_value, parse_draft_send_ledger, parse_upload_dir,
+        provider_auto_saves_sent, resolve_smtp_send_timeout,
     };
     use crate::smtp::{SmtpAccountConfig, SmtpSecurity};
     use std::collections::{BTreeMap, HashMap};
+
+    #[test]
+    fn draft_send_ledger_requires_an_absolute_path() {
+        assert_eq!(parse_draft_send_ledger(None).unwrap(), None);
+        assert_eq!(parse_draft_send_ledger(Some("  ")).unwrap(), None);
+        assert!(parse_draft_send_ledger(Some("relative/ledger")).is_err());
+        let absolute = std::env::temp_dir().join("mail-mcp-draft-send.ledger");
+        #[cfg(unix)]
+        assert_eq!(
+            parse_draft_send_ledger(absolute.to_str()).unwrap(),
+            Some(absolute)
+        );
+        #[cfg(not(unix))]
+        assert!(parse_draft_send_ledger(absolute.to_str()).is_err());
+    }
 
     /// Build a ServerConfig with one SMTP account at `host` whose per-account
     /// SAVE_SENT is `account_save_sent`, and a global `MAIL_SMTP_SAVE_SENT`
@@ -886,6 +925,7 @@ mod tests {
             smtp_send_timeout_ms: 300_000,
             write_enabled: true,
             drafts_enabled: true,
+            draft_send_ledger: None,
             connect_timeout_ms: 5_000,
             greeting_timeout_ms: 5_000,
             socket_timeout_ms: 15_000,

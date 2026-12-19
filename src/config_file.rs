@@ -1118,6 +1118,7 @@ const GLOBAL_KEYS: &[&str] = &[
     "MAIL_ATTACHMENT_DOWNLOAD_DIR",
     "MAIL_ATTACHMENT_UPLOAD_DIR",
     "MAIL_OAUTH2_TOKEN_STORE",
+    "MAIL_DRAFT_SEND_LEDGER",
     "MAIL_TLS_USE_NATIVE_CERTS",
     "MAIL_TLS_CA_BUNDLE",
     "MAIL_MCP_TRANSPORT",
@@ -1229,6 +1230,11 @@ const SETTINGS: &[Field] = &[
     Field {
         name: "oauth2_token_store",
         env_suffix: "MAIL_OAUTH2_TOKEN_STORE",
+        kind: ValueKind::String,
+    },
+    Field {
+        name: "draft_send_ledger",
+        env_suffix: "MAIL_DRAFT_SEND_LEDGER",
         kind: ValueKind::String,
     },
     Field {

@@ -976,6 +976,7 @@ see the [TOML configuration reference](docs/advanced-configuration.md#toml-confi
 | `MAIL_IMAP_WRITE_ENABLED` | false | Enable IMAP write operations |
 | `MAIL_SMTP_WRITE_ENABLED` | false | Enable SMTP/Graph send operations |
 | `MAIL_DRAFTS_ENABLED` | false | Enable the draft tools (`draft_send` also needs `MAIL_SMTP_WRITE_ENABLED`) |
+| `MAIL_DRAFT_SEND_LEDGER` | unset | Opt-in durable duplicate draft-send protection on Unix; see [advanced configuration](docs/advanced-configuration.md#durable-draft-send-attempt-ledger) |
 | `MAIL_SMTP_SAVE_SENT` | unset | Global Sent-copy override; per-account choice wins, otherwise Gmail/Zoho skip the IMAP copy and other hosts save it |
 | `MAIL_SMTP_CONNECT_TIMEOUT_MS` | 30000 | SMTP TCP/TLS/auth timeout (connect phase) |
 | `MAIL_SMTP_SEND_TIMEOUT_MS` | 300000 | SMTP DATA transmission timeout (5 min — accommodates large attachments) |

@@ -22,8 +22,17 @@
 //! a draft. `MAIL_DRAFTS_ENABLED` therefore lets an agent prepare mail
 //! without being able to delete or send anything else.
 
+#[cfg(test)]
+use std::collections::HashSet;
+use std::fs::{File, OpenOptions};
+use std::io::{Read, Seek, Write};
+use std::path::{Path, PathBuf};
+#[cfg(test)]
+use std::sync::Mutex;
+
 use base64::Engine;
 use chrono::Utc;
+use sha2::{Digest, Sha256};
 use tracing::warn;
 
 use super::{
@@ -51,9 +60,11 @@ const MAX_DRAFT_LIST_LIMIT: usize = 50;
 const MAX_DRAFT_ID_CHARS: usize = 1024;
 /// Flags set on drafts appended over IMAP
 const IMAP_DRAFT_FLAGS: &str = "\\Draft \\Seen";
+const DRAFT_SEND_LEDGER_MAX_BYTES: u64 = 1024 * 1024;
+const DRAFT_SEND_LEDGER_RECORD_BYTES: usize = 65;
 
 /// Where an account's drafts live
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(super) enum DraftBackend {
     /// Exchange Web Services (account has `MAIL_EWS_<ID>_*`)
     Ews,
@@ -61,6 +72,282 @@ pub(super) enum DraftBackend {
     Graph,
     /// IMAP Drafts folder, sent through SMTP
     Imap,
+}
+
+/// Identity of one logical draft send within a server instance.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub(super) struct DraftSendKey {
+    account_id: String,
+    backend: DraftBackend,
+    draft_id: String,
+}
+
+/// Permanent claims for draft sends attempted through this server.
+///
+/// Claims deliberately have no release path. Once provider work starts, a
+/// cancellation or transport error can have an ambiguous delivery outcome;
+/// after delivery, cleanup can also fail. Retaining the claim makes every one
+/// of those cases fail closed instead of allowing an automatic duplicate.
+#[derive(Debug)]
+pub(super) enum DraftSendClaims {
+    Disabled,
+    Persistent {
+        path: Option<PathBuf>,
+    },
+    #[cfg(test)]
+    InMemory {
+        claimed: Mutex<HashSet<DraftSendKey>>,
+    },
+}
+
+impl DraftSendClaims {
+    pub(super) fn disabled() -> Self {
+        Self::Disabled
+    }
+
+    pub(super) fn persistent(path: Option<PathBuf>) -> Self {
+        Self::Persistent { path }
+    }
+
+    #[cfg(test)]
+    pub(super) fn in_memory() -> Self {
+        Self::InMemory {
+            claimed: Mutex::new(HashSet::new()),
+        }
+    }
+
+    fn claim(&self, key: DraftSendKey) -> AppResult<()> {
+        match self {
+            Self::Disabled => Ok(()),
+            Self::Persistent { path } => {
+                let path = path.as_ref().ok_or_else(|| {
+                    AppError::Internal(
+                        "draft_send requires MAIL_DRAFT_SEND_LEDGER to name a pre-provisioned private ledger file at an absolute path"
+                            .to_owned(),
+                    )
+                })?;
+                claim_persistent(path, &key)
+            }
+            #[cfg(test)]
+            Self::InMemory { claimed } => {
+                let mut claimed = claimed
+                    .lock()
+                    .map_err(|_| AppError::Internal("draft send claim lock poisoned".to_owned()))?;
+                if !claimed.insert(key) {
+                    return Err(already_claimed_error());
+                }
+                Ok(())
+            }
+        }
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        match self {
+            Self::Disabled | Self::Persistent { .. } => 0,
+            Self::InMemory { claimed } => claimed.lock().map_or(0, |claimed| claimed.len()),
+        }
+    }
+}
+
+fn already_claimed_error() -> AppError {
+    AppError::Conflict(
+        "draft_send was already attempted for this draft; the prior outcome may be in progress or uncertain, so retry is refused"
+            .to_owned(),
+    )
+}
+
+fn claim_persistent(path: &Path, key: &DraftSendKey) -> AppResult<()> {
+    if !path.is_absolute() {
+        return Err(AppError::Internal(
+            "draft-send ledger path is not absolute".to_owned(),
+        ));
+    }
+    let parent = path.parent().ok_or_else(|| {
+        AppError::Internal("draft-send ledger has no parent directory".to_owned())
+    })?;
+    validate_private_directory(parent)?;
+
+    let mut file = open_ledger(path)?;
+    file.try_lock().map_err(|error| {
+        AppError::Conflict(format!(
+            "draft-send ledger is busy; send refused without retry: {error}"
+        ))
+    })?;
+    validate_private_file(&file)?;
+
+    let length = file
+        .metadata()
+        .map_err(|error| ledger_io("read ledger metadata", error))?
+        .len();
+    if length > DRAFT_SEND_LEDGER_MAX_BYTES {
+        return Err(AppError::Internal(format!(
+            "draft-send ledger exceeds the {} byte limit",
+            DRAFT_SEND_LEDGER_MAX_BYTES
+        )));
+    }
+    let mut contents = Vec::with_capacity(length as usize);
+    file.rewind()
+        .map_err(|error| ledger_io("seek ledger", error))?;
+    file.read_to_end(&mut contents)
+        .map_err(|error| ledger_io("read ledger", error))?;
+    if contents.len() as u64 != length {
+        return Err(AppError::Internal(
+            "draft-send ledger changed while exclusively locked".to_owned(),
+        ));
+    }
+    validate_ledger(&contents)?;
+
+    let digest = draft_send_digest(key);
+    if contents
+        .as_chunks::<DRAFT_SEND_LEDGER_RECORD_BYTES>()
+        .0
+        .iter()
+        .any(|record| record[..64] == digest)
+    {
+        return Err(already_claimed_error());
+    }
+    if length > DRAFT_SEND_LEDGER_MAX_BYTES - DRAFT_SEND_LEDGER_RECORD_BYTES as u64 {
+        return Err(AppError::Internal(
+            "draft-send ledger is full; manual reconciliation is required".to_owned(),
+        ));
+    }
+
+    file.seek(std::io::SeekFrom::End(0))
+        .map_err(|error| ledger_io("seek ledger end", error))?;
+    file.write_all(&digest)
+        .map_err(|error| ledger_io("append ledger claim", error))?;
+    file.write_all(b"\n")
+        .map_err(|error| ledger_io("append ledger terminator", error))?;
+    file.sync_all()
+        .map_err(|error| ledger_io("durably sync ledger claim", error))?;
+    Ok(())
+}
+
+fn open_ledger(path: &Path) -> AppResult<File> {
+    let mut existing = OpenOptions::new();
+    existing.read(true).write(true);
+    configure_private_open(&mut existing);
+    existing
+        .open(path)
+        .map_err(|error| ledger_io("open existing ledger", error))
+}
+
+#[cfg(unix)]
+fn configure_private_open(options: &mut OpenOptions) {
+    use std::os::unix::fs::OpenOptionsExt;
+    options.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+}
+
+#[cfg(not(unix))]
+fn configure_private_open(_options: &mut OpenOptions) {}
+
+#[cfg(unix)]
+fn validate_private_directory(path: &Path) -> AppResult<()> {
+    use std::os::unix::fs::MetadataExt;
+    let metadata = path
+        .metadata()
+        .map_err(|error| ledger_io("inspect ledger directory", error))?;
+    if !metadata.is_dir() || metadata.uid() != effective_uid() || metadata.mode() & 0o077 != 0 {
+        return Err(AppError::Internal(
+            "draft-send ledger directory must exist, be owned by this user, and deny group/other access"
+                .to_owned(),
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn validate_private_directory(path: &Path) -> AppResult<()> {
+    if !path.is_dir() {
+        return Err(AppError::Internal(
+            "draft-send ledger directory must already exist".to_owned(),
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn validate_private_file(file: &File) -> AppResult<()> {
+    use std::os::unix::fs::MetadataExt;
+    let metadata = file
+        .metadata()
+        .map_err(|error| ledger_io("inspect ledger", error))?;
+    if !metadata.is_file() || metadata.uid() != effective_uid() || metadata.mode() & 0o077 != 0 {
+        return Err(AppError::Internal(
+            "draft-send ledger must be a private regular file owned by this user".to_owned(),
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn validate_private_file(file: &File) -> AppResult<()> {
+    if !file
+        .metadata()
+        .map_err(|error| ledger_io("inspect ledger", error))?
+        .is_file()
+    {
+        return Err(AppError::Internal(
+            "draft-send ledger must be a regular file".to_owned(),
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn effective_uid() -> u32 {
+    // SAFETY: geteuid has no arguments and no memory-safety preconditions.
+    unsafe { libc::geteuid() }
+}
+
+fn validate_ledger(contents: &[u8]) -> AppResult<()> {
+    if !contents
+        .len()
+        .is_multiple_of(DRAFT_SEND_LEDGER_RECORD_BYTES)
+    {
+        return Err(AppError::Internal(
+            "draft-send ledger is corrupt or contains a partial write".to_owned(),
+        ));
+    }
+    for record in contents.as_chunks::<DRAFT_SEND_LEDGER_RECORD_BYTES>().0 {
+        if record[64] != b'\n'
+            || !record[..64]
+                .iter()
+                .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(byte))
+        {
+            return Err(AppError::Internal(
+                "draft-send ledger contains an invalid record".to_owned(),
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn draft_send_digest(key: &DraftSendKey) -> [u8; 64] {
+    let mut hasher = Sha256::new();
+    hasher.update(b"mail-mcp draft-send claim v1\0");
+    hasher.update([match key.backend {
+        DraftBackend::Ews => 1,
+        DraftBackend::Graph => 2,
+        DraftBackend::Imap => 3,
+    }]);
+    for value in [&key.account_id, &key.draft_id] {
+        hasher.update((value.len() as u64).to_be_bytes());
+        hasher.update(value.as_bytes());
+    }
+    let hash = hasher.finalize();
+    let mut encoded = [0_u8; 64];
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    for (index, byte) in hash.iter().copied().enumerate() {
+        encoded[index * 2] = HEX[(byte >> 4) as usize];
+        encoded[index * 2 + 1] = HEX[(byte & 0x0f) as usize];
+    }
+    encoded
+}
+
+fn ledger_io(action: &str, error: std::io::Error) -> AppError {
+    AppError::Internal(format!("failed to {action}: {error}"))
 }
 
 impl DraftBackend {
@@ -274,6 +561,10 @@ impl MailImapServer {
         validate_account_id(&input.account_id)?;
         validate_draft_id(&input.draft_id)?;
         let backend = self.draft_backend(&input.account_id)?;
+        if !matches!(*self.draft_send_claims, DraftSendClaims::Disabled) {
+            let claim = draft_send_key(backend, &input.account_id, &input.draft_id)?;
+            self.draft_send_claims.claim(claim)?;
+        }
 
         match backend {
             DraftBackend::Imap => {
@@ -964,6 +1255,23 @@ impl MailImapServer {
     }
 }
 
+/// Build the claim key, normalizing parseable IMAP ids to their encoded form.
+fn draft_send_key(
+    backend: DraftBackend,
+    account_id: &str,
+    draft_id: &str,
+) -> AppResult<DraftSendKey> {
+    let draft_id = match backend {
+        DraftBackend::Imap => parse_and_validate_message_id(account_id, draft_id)?.encode(),
+        DraftBackend::Ews | DraftBackend::Graph => draft_id.to_owned(),
+    };
+    Ok(DraftSendKey {
+        account_id: account_id.to_owned(),
+        backend,
+        draft_id,
+    })
+}
+
 // ─── Helpers ────────────────────────────────────────────────────────────────
 
 fn require_drafts_enabled(config: &ServerConfig) -> AppResult<()> {
@@ -1353,6 +1661,7 @@ mod tests {
             smtp_send_timeout_ms: 300_000,
             write_enabled: false,
             drafts_enabled: true,
+            draft_send_ledger: None,
             connect_timeout_ms: 5_000,
             greeting_timeout_ms: 5_000,
             socket_timeout_ms: 5_000,
@@ -1365,6 +1674,24 @@ mod tests {
             oauth2_token_store: None,
             tls_trust: Default::default(),
         }
+    }
+
+    fn private_test_directory() -> tempfile::TempDir {
+        let directory = tempfile::tempdir().expect("temporary directory");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(directory.path(), std::fs::Permissions::from_mode(0o700))
+                .expect("restrict test directory permissions");
+        }
+        directory
+    }
+
+    fn create_private_ledger(path: &Path) {
+        let mut options = OpenOptions::new();
+        options.read(true).write(true).create_new(true);
+        configure_private_open(&mut options);
+        options.open(path).expect("precreate private ledger");
     }
 
     /// Every tool that sends mail must refuse when MAIL_SMTP_WRITE_ENABLED is
@@ -1427,6 +1754,11 @@ mod tests {
                 .draft_send_impl(serde_json::from_value(message.clone()).unwrap())
                 .await,
         );
+        assert_eq!(
+            server.draft_send_claims.len(),
+            0,
+            "a disabled write gate must not consume a draft send claim"
+        );
         let ews = server
             .ews_send_message(rmcp::handler::server::wrapper::Parameters(
                 serde_json::from_value(message.clone()).unwrap(),
@@ -1436,6 +1768,26 @@ mod tests {
             Err(err) => assert!(err.message.contains("MAIL_SMTP_WRITE_ENABLED"), "{err:?}"),
             Ok(_) => panic!("ews_send_message: sent with the send gate off"),
         }
+    }
+
+    #[test]
+    fn production_without_ledger_preserves_existing_send_behavior() {
+        let server = MailImapServer::new(routing_test_config(), None);
+        assert!(matches!(
+            *server.draft_send_claims,
+            DraftSendClaims::Disabled
+        ));
+    }
+
+    #[test]
+    fn production_with_ledger_selects_persistent_guard() {
+        let mut config = routing_test_config();
+        config.draft_send_ledger = Some(std::env::temp_dir().join("draft-send.ledger"));
+        let server = MailImapServer::new(config, None);
+        assert!(matches!(
+            *server.draft_send_claims,
+            DraftSendClaims::Persistent { .. }
+        ));
     }
 
     fn oauth2_config() -> crate::oauth2::OAuth2AccountConfig {
@@ -1498,6 +1850,264 @@ mod tests {
         assert!(validate_draft_id("   ").is_err());
         assert!(validate_draft_id("a\r\nb").is_err());
         assert!(validate_draft_id(&"x".repeat(MAX_DRAFT_ID_CHARS + 1)).is_err());
+    }
+
+    #[test]
+    fn concurrent_draft_send_claims_allow_exactly_one_attempt() {
+        let claims = std::sync::Arc::new(DraftSendClaims::in_memory());
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(16));
+        let key =
+            draft_send_key(DraftBackend::Imap, "acct", "imap:acct:Drafts:1:2").expect("valid key");
+        let handles: Vec<_> = (0..16)
+            .map(|_| {
+                let claims = claims.clone();
+                let barrier = barrier.clone();
+                let key = key.clone();
+                std::thread::spawn(move || {
+                    barrier.wait();
+                    claims.claim(key)
+                })
+            })
+            .collect();
+
+        let results: Vec<_> = handles
+            .into_iter()
+            .map(|handle| handle.join().expect("claim thread completes"))
+            .collect();
+        assert_eq!(results.iter().filter(|result| result.is_ok()).count(), 1);
+        assert_eq!(
+            results
+                .iter()
+                .filter(|result| matches!(result, Err(AppError::Conflict(_))))
+                .count(),
+            15
+        );
+        assert_eq!(claims.len(), 1);
+    }
+
+    #[test]
+    fn persistent_claim_survives_fresh_store_and_hides_identity() {
+        let directory = private_test_directory();
+        let path = directory.path().join("draft-send.ledger");
+        create_private_ledger(&path);
+        let key = draft_send_key(DraftBackend::Imap, "acct", "imap:acct:Drafts:0001:0002")
+            .expect("valid key");
+
+        DraftSendClaims::persistent(Some(path.clone()))
+            .claim(key)
+            .expect("first durable claim succeeds");
+        let stored = std::fs::read(&path).expect("ledger readable");
+        assert_eq!(stored.len(), DRAFT_SEND_LEDGER_RECORD_BYTES);
+        assert!(!stored.windows(4).any(|bytes| bytes == b"acct"));
+        assert!(!stored.windows(6).any(|bytes| bytes == b"Drafts"));
+
+        let canonical_alias = draft_send_key(DraftBackend::Imap, "acct", "imap:acct:Drafts:1:2")
+            .expect("valid alias");
+        assert!(matches!(
+            DraftSendClaims::persistent(Some(path)).claim(canonical_alias),
+            Err(AppError::Conflict(_))
+        ));
+    }
+
+    #[test]
+    fn independent_persistent_claimers_share_one_exclusive_ledger() {
+        let directory = private_test_directory();
+        let path = directory.path().join("draft-send.ledger");
+        create_private_ledger(&path);
+        let key = draft_send_key(DraftBackend::Graph, "acct", "opaque-draft").expect("valid key");
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(2));
+        let handles: Vec<_> = (0..2)
+            .map(|_| {
+                let barrier = barrier.clone();
+                let path = path.clone();
+                let key = key.clone();
+                std::thread::spawn(move || {
+                    barrier.wait();
+                    DraftSendClaims::persistent(Some(path)).claim(key)
+                })
+            })
+            .collect();
+        let results: Vec<_> = handles
+            .into_iter()
+            .map(|handle| handle.join().expect("claimer completes"))
+            .collect();
+        assert_eq!(results.iter().filter(|result| result.is_ok()).count(), 1);
+        assert_eq!(
+            results
+                .iter()
+                .filter(|result| matches!(result, Err(AppError::Conflict(_))))
+                .count(),
+            1
+        );
+    }
+
+    #[test]
+    fn persistent_claim_fails_closed_on_missing_path_corruption_and_contention() {
+        let key = draft_send_key(DraftBackend::Ews, "acct", "opaque-draft").expect("valid key");
+        assert!(matches!(
+            DraftSendClaims::persistent(None).claim(key.clone()),
+            Err(AppError::Internal(_))
+        ));
+
+        let directory = private_test_directory();
+        let corrupt_path = directory.path().join("corrupt.ledger");
+        create_private_ledger(&corrupt_path);
+        let seed = draft_send_key(DraftBackend::Ews, "acct", "seed-draft").expect("seed key");
+        DraftSendClaims::persistent(Some(corrupt_path.clone()))
+            .claim(seed)
+            .expect("seed valid ledger");
+        OpenOptions::new()
+            .append(true)
+            .open(&corrupt_path)
+            .and_then(|mut file| file.write_all(b"partial"))
+            .expect("append partial record");
+        assert!(matches!(
+            DraftSendClaims::persistent(Some(corrupt_path)).claim(key.clone()),
+            Err(AppError::Internal(_))
+        ));
+
+        let busy_path = directory.path().join("busy.ledger");
+        create_private_ledger(&busy_path);
+        DraftSendClaims::persistent(Some(busy_path.clone()))
+            .claim(key)
+            .expect("seed valid ledger");
+        let busy = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&busy_path)
+            .expect("open ledger");
+        busy.try_lock().expect("hold exclusive lock");
+        let other =
+            draft_send_key(DraftBackend::Ews, "acct", "other-draft").expect("valid second key");
+        assert!(matches!(
+            DraftSendClaims::persistent(Some(busy_path)).claim(other),
+            Err(AppError::Conflict(_))
+        ));
+    }
+
+    #[test]
+    fn persistent_claim_fails_closed_when_ledger_file_is_absent_without_creating_it() {
+        let directory = private_test_directory();
+        let path = directory.path().join("absent.ledger");
+        let key = draft_send_key(DraftBackend::Graph, "acct", "opaque-draft").expect("valid key");
+
+        let error = DraftSendClaims::persistent(Some(path.clone()))
+            .claim(key)
+            .expect_err("absent operator-provisioned ledger must fail closed");
+
+        assert!(matches!(error, AppError::Internal(_)), "{error}");
+        assert!(
+            error.to_string().contains("open existing ledger"),
+            "{error}"
+        );
+        assert!(!path.exists(), "failed claim must not create the ledger");
+    }
+
+    #[test]
+    fn persistent_claim_fails_closed_at_bounded_capacity() {
+        let directory = private_test_directory();
+        let path = directory.path().join("full.ledger");
+        create_private_ledger(&path);
+        let seed = draft_send_key(DraftBackend::Graph, "acct", "seed").expect("seed key");
+        DraftSendClaims::persistent(Some(path.clone()))
+            .claim(seed)
+            .expect("seed private ledger");
+
+        let records = DRAFT_SEND_LEDGER_MAX_BYTES / DRAFT_SEND_LEDGER_RECORD_BYTES as u64;
+        let mut contents =
+            Vec::with_capacity((records * DRAFT_SEND_LEDGER_RECORD_BYTES as u64) as usize);
+        let mut record = [b'0'; DRAFT_SEND_LEDGER_RECORD_BYTES];
+        record[64] = b'\n';
+        for _ in 0..records {
+            contents.extend_from_slice(&record);
+        }
+        OpenOptions::new()
+            .write(true)
+            .truncate(true)
+            .open(&path)
+            .and_then(|mut file| file.write_all(&contents))
+            .expect("write bounded valid ledger");
+
+        let next = draft_send_key(DraftBackend::Graph, "acct", "next").expect("next key");
+        let error = DraftSendClaims::persistent(Some(path))
+            .claim(next)
+            .expect_err("full ledger must refuse another claim");
+        assert!(matches!(error, AppError::Internal(_)), "{error}");
+        assert!(error.to_string().contains("full"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn cancellation_ambiguous_send_and_cleanup_failure_keep_claim_terminal() {
+        let claims = std::sync::Arc::new(DraftSendClaims::in_memory());
+        let cancelled_key =
+            draft_send_key(DraftBackend::Graph, "acct", "graph-draft").expect("valid key");
+        let (claimed_tx, claimed_rx) = tokio::sync::oneshot::channel();
+        let task_claims = claims.clone();
+        let task_key = cancelled_key.clone();
+        let task = tokio::spawn(async move {
+            task_claims.claim(task_key).expect("first claim succeeds");
+            claimed_tx.send(()).expect("test receiver remains");
+            std::future::pending::<()>().await;
+        });
+        claimed_rx
+            .await
+            .expect("claim completed before cancellation");
+        task.abort();
+        let _ = task.await;
+        assert!(matches!(
+            claims.claim(cancelled_key),
+            Err(AppError::Conflict(_))
+        ));
+
+        let ambiguous_key =
+            draft_send_key(DraftBackend::Ews, "acct", "ews-draft").expect("valid key");
+        claims
+            .claim(ambiguous_key.clone())
+            .expect("first claim succeeds");
+        let ambiguous_outcome: AppResult<()> =
+            Err(AppError::Timeout("synthetic ambiguous send".to_owned()));
+        assert!(ambiguous_outcome.is_err());
+        assert!(matches!(
+            claims.claim(ambiguous_key),
+            Err(AppError::Conflict(_))
+        ));
+
+        let cleanup_key =
+            draft_send_key(DraftBackend::Imap, "acct", "imap:acct:Drafts:1:9").expect("valid key");
+        claims
+            .claim(cleanup_key.clone())
+            .expect("first claim succeeds");
+        let post_send_cleanup: AppResult<()> = Err(AppError::Internal(
+            "synthetic draft deletion failure".to_owned(),
+        ));
+        assert!(post_send_cleanup.is_err());
+        assert!(matches!(
+            claims.claim(cleanup_key),
+            Err(AppError::Conflict(_))
+        ));
+    }
+
+    #[test]
+    fn draft_send_claim_identity_includes_account_backend_and_canonical_id() {
+        let claims = DraftSendClaims::in_memory();
+        let canonical = draft_send_key(DraftBackend::Imap, "acct", "imap:acct:Drafts:0001:0002")
+            .expect("valid key");
+        claims.claim(canonical).expect("first claim succeeds");
+        let alias =
+            draft_send_key(DraftBackend::Imap, "acct", "imap:acct:Drafts:1:2").expect("valid key");
+        assert!(matches!(claims.claim(alias), Err(AppError::Conflict(_))));
+
+        for key in [
+            draft_send_key(DraftBackend::Imap, "other", "imap:other:Drafts:1:2")
+                .expect("different account key"),
+            draft_send_key(DraftBackend::Graph, "acct", "imap:acct:Drafts:1:2")
+                .expect("different backend key"),
+            draft_send_key(DraftBackend::Imap, "acct", "imap:acct:Drafts:1:3")
+                .expect("different draft key"),
+        ] {
+            claims.claim(key).expect("distinct identity may proceed");
+        }
+        assert_eq!(claims.len(), 4);
     }
 
     fn greenmail_draft_config() -> ServerConfig {
@@ -1592,7 +2202,7 @@ mod tests {
     #[ignore = "requires GreenMail"]
     async fn greenmail_draft_cycle() {
         let config = greenmail_draft_config();
-        let server = MailImapServer::new(config.clone(), None);
+        let server = MailImapServer::new_for_test(config.clone(), None);
         let tag = uuid::Uuid::new_v4().simple().to_string();
         let first_subject = format!("draft {tag} v1");
         let final_subject = format!("draft {tag} v2");

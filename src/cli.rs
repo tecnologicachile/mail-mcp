@@ -39,6 +39,7 @@ With no config file, MAIL_* variables and a legacy .env file are used, \
 including when HOME is unset. A config file disables .env discovery. \
 Config and account commands need --config, MAIL_CONFIG_FILE, or a home directory. \
 Environment variables override file settings.\n\n\
+MAIL_DRAFT_SEND_LEDGER optionally enables durable draft-send protection on Unix.\n\n\
 Secrets are requested on the terminal and are never accepted as arguments.",
     propagate_version = true
 )]

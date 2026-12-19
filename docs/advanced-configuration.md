@@ -244,6 +244,7 @@ be supplied by their corresponding process environment variable instead.
 |---|---|---|---|
 | `write_enabled` | boolean | `false`; enables IMAP writes | `MAIL_IMAP_WRITE_ENABLED` |
 | `drafts_enabled` | boolean | `false`; enables draft tools independently of IMAP writes | `MAIL_DRAFTS_ENABLED` |
+| `draft_send_ledger` | string | Unset; existing send behavior unchanged. Set an absolute private local ledger path on Unix to enable protection | `MAIL_DRAFT_SEND_LEDGER` |
 | `smtp_write_enabled` | boolean | `false`; enables sending, including `draft_send` | `MAIL_SMTP_WRITE_ENABLED` |
 | `smtp_save_sent` | boolean | Unset; account override wins, then this setting, then provider default | `MAIL_SMTP_SAVE_SENT` |
 | `smtp_connect_timeout_ms` | integer | `30000`; SMTP connection/authentication timeout | `MAIL_SMTP_CONNECT_TIMEOUT_MS` |
@@ -265,6 +266,64 @@ be supplied by their corresponding process environment variable instead.
 An explicit `MAIL_SMTP_SEND_TIMEOUT_MS` wins; otherwise the legacy process
 variable overrides the file's `smtp_send_timeout_ms`. There is no
 `smtp_timeout_ms` TOML field.
+
+### Durable draft-send attempt ledger
+
+To opt in to durable duplicate-send protection on Unix, set
+`MAIL_DRAFT_SEND_LEDGER` (or `[settings].draft_send_ledger`)
+to name an absolute path on a local filesystem whose locking and durable-sync
+semantics are provided by the operating system. When unset, existing send
+behavior is unchanged; Windows configuration is rejected pending equivalent
+file-permission validation. Pre-provision the parent
+directory and the ledger file before starting the server; the server never
+creates a missing ledger. On Unix the directory and file must be owned by the
+server user and deny all group/other access. For a new path, provision both as
+the server user before first startup:
+
+```sh
+install -d -m 700 /var/lib/mail-mcp/private
+install -m 600 /dev/null /var/lib/mail-mcp/private/draft-send.ledger
+```
+
+The second command is initial provisioning only: do not rerun it against an
+existing ledger because replacing or truncating that file destroys claim
+history.
+
+```toml
+[settings]
+draft_send_ledger = "/var/lib/mail-mcp/private/draft-send.ledger"
+```
+
+Every server process that can address the same provider drafts must use this
+exact shared ledger path. The file is append-only, limited to 1 MiB, and stores
+one 64-character lowercase SHA-256 key plus a newline per attempt. The server
+takes a nonblocking exclusive file lock, validates the complete ledger,
+appends the claim, and durably syncs it before contacting IMAP, SMTP, Graph, or
+EWS. When enabled, it fails closed on an unsafe or unavailable path,
+a missing ledger file, lock contention, corruption or a partial record,
+capacity exhaustion, or any write/sync error. The ledger is accessed only by
+`draft_send`, not at startup or by read-only, create, update, list, or delete
+operations.
+
+Claim identity is the configured account id, selected backend, and canonical
+draft id. IMAP ids include mailbox, UIDVALIDITY, and UID, so a server-side
+UIDVALIDITY change produces a different identity. Two configuration aliases
+for the same provider account are also different identities. Use one stable
+account id across every process; the ledger cannot detect aliases. Graph and
+EWS rely on their provider-supplied opaque draft ids. Sends performed directly
+by another client or provider UI remain outside this guard.
+
+Claims never expire and are never removed. After an uncertain result, inspect
+the provider's Sent and Drafts state manually. Do not retry the same draft id;
+if delivery is conclusively absent, create a replacement draft with a new id
+and send that instead. Treat corruption, a partial record, or a full ledger as
+an operator incident and preserve the original file for investigation. Never
+repair, truncate, rotate, or delete a live ledger while any server is running.
+Replacing or deleting it discards all duplicate-prevention history, so do so
+only after stopping every process, reconciling all possible sends, archiving
+the old ledger securely, and accepting that every old identity can be claimed
+again. The unkeyed claim digests are not anonymized data: keep the ledger
+private and do not share it as diagnostic output.
 
 #### `[accounts.ID.imap]`
 
