@@ -90,6 +90,8 @@ pub struct SmtpAccountConfig {
     /// mailboxes where auth uses a personal account but the From should be
     /// the group address).
     pub from_email: Option<String>,
+    /// Authorized sender addresses. Presence enables strict sender selection.
+    pub from_addresses: Option<Vec<String>>,
     /// Display name shown with the From address (`MAIL_SMTP_<ID>_FROM_NAME`).
     ///
     /// `None` = bare address, the previous behavior. Non-ASCII names are
@@ -111,7 +113,11 @@ impl SmtpAccountConfig {
     /// display name when set. The name is quoted and escaped by lettre, so
     /// commas, quotes and non-ASCII characters are safe.
     pub fn sender_header(&self) -> String {
-        let address = self.effective_from();
+        self.sender_header_for(self.effective_from())
+    }
+
+    /// Render a selected address with the account's optional display name.
+    pub fn sender_header_for(&self, address: &str) -> String {
         match (&self.from_name, address.parse::<lettre::Address>()) {
             (Some(name), Ok(address)) => Mailbox::new(Some(name.clone()), address).to_string(),
             _ => address.to_owned(),
@@ -231,9 +237,9 @@ pub async fn send_raw_email(
     recipients: &[String],
     rfc822: &[u8],
 ) -> AppResult<()> {
-    let from: Address = envelope_from.parse().map_err(|e| {
-        AppError::InvalidInput(format!("invalid envelope sender '{envelope_from}': {e}"))
-    })?;
+    let from: Address = envelope_from
+        .parse()
+        .map_err(|_| AppError::invalid("invalid envelope sender"))?;
     let to = recipients
         .iter()
         .map(|addr| {
@@ -300,14 +306,47 @@ pub async fn verify_smtp(
 
 // ─── Internals ───────────────────────────────────────────────────────────────
 
+struct NormalizedContent {
+    text: Option<String>,
+    html: Option<String>,
+    attachments: Vec<SinglePart>,
+}
+
+fn normalize_content(comp: &EmailComposition) -> AppResult<NormalizedContent> {
+    let mut attachments = Vec::with_capacity(comp.attachments.len());
+    for file in &comp.attachments {
+        let content_type = ContentType::parse(&file.content_type)
+            .or_else(|_| ContentType::parse("application/octet-stream"))
+            .map_err(|_| AppError::Internal("cannot set attachment media type".into()))?;
+        attachments.push(
+            lettre::message::Attachment::new(file.filename.clone())
+                .body(file.content.clone(), content_type),
+        );
+    }
+    Ok(NormalizedContent {
+        text: comp.body_text.as_deref().map(sanitize_cdata),
+        html: comp.body_html.as_deref().map(sanitize_cdata),
+        attachments,
+    })
+}
+
 /// Build a lettre Message from composition parameters.
 ///
 /// `keep_bcc` keeps the `Bcc` header in the serialized message (drafts);
 /// sent messages drop it so blind recipients stay hidden.
 fn build_message(comp: &EmailComposition, keep_bcc: bool) -> AppResult<Message> {
-    let from_mailbox: Mailbox = comp.from.parse().map_err(|e| {
-        AppError::InvalidInput(format!("invalid From address '{}': {e}", comp.from))
-    })?;
+    build_normalized_message(comp, normalize_content(comp)?, keep_bcc)
+}
+
+fn build_normalized_message(
+    comp: &EmailComposition,
+    content: NormalizedContent,
+    keep_bcc: bool,
+) -> AppResult<Message> {
+    let from_mailbox: Mailbox = comp
+        .from
+        .parse()
+        .map_err(|_| AppError::invalid("invalid From address"))?;
 
     let message_id = generate_message_id(from_mailbox.email.as_ref());
     let mut builder: MessageBuilder = Message::builder()
@@ -355,32 +394,27 @@ fn build_message(comp: &EmailComposition, keep_bcc: bool) -> AppResult<Message> 
         builder = builder.references(references.clone());
     }
 
-    // Sanitize CDATA artifacts from body text (Zoho bug: ]]> leaks into plain text)
-    let body_text = comp.body_text.as_ref().map(|t| sanitize_cdata(t));
-    let body_html = comp.body_html.as_ref().map(|h| sanitize_cdata(h));
-
-    // Build body part
-    let body_part = match (&body_text, &body_html) {
+    let body_part = match (content.text, content.html) {
         (Some(text), Some(html)) => MultiPart::alternative()
             .singlepart(
                 SinglePart::builder()
                     .content_type(ContentType::TEXT_PLAIN)
-                    .body(text.clone()),
+                    .body(text),
             )
             .singlepart(
                 SinglePart::builder()
                     .content_type(ContentType::TEXT_HTML)
-                    .body(html.clone()),
+                    .body(html),
             ),
         (Some(text), None) => MultiPart::alternative().singlepart(
             SinglePart::builder()
                 .content_type(ContentType::TEXT_PLAIN)
-                .body(text.clone()),
+                .body(text),
         ),
         (None, Some(html)) => MultiPart::alternative().singlepart(
             SinglePart::builder()
                 .content_type(ContentType::TEXT_HTML)
-                .body(html.clone()),
+                .body(html),
         ),
         (None, None) => MultiPart::alternative().singlepart(
             SinglePart::builder()
@@ -389,29 +423,18 @@ fn build_message(comp: &EmailComposition, keep_bcc: bool) -> AppResult<Message> 
         ),
     };
 
-    // If attachments, wrap in multipart/mixed; otherwise just use body
-    let message = if comp.attachments.is_empty() {
-        builder
-            .multipart(body_part)
-            .map_err(|e| AppError::Internal(format!("failed to build message: {e}")))?
+    let body = if content.attachments.is_empty() {
+        body_part
     } else {
         let mut mixed = MultiPart::mixed().multipart(body_part);
-        for att in &comp.attachments {
-            let ct: ContentType = att
-                .content_type
-                .parse()
-                .unwrap_or(ContentType::parse("application/octet-stream").unwrap());
-            mixed = mixed.singlepart(
-                lettre::message::Attachment::new(att.filename.clone())
-                    .body(att.content.clone(), ct),
-            );
+        for attachment in content.attachments {
+            mixed = mixed.singlepart(attachment);
         }
-        builder.multipart(mixed).map_err(|e| {
-            AppError::Internal(format!("failed to build message with attachments: {e}"))
-        })?
+        mixed
     };
-
-    Ok(message)
+    builder
+        .multipart(body)
+        .map_err(|e| AppError::Internal(format!("failed to build message: {e}")))
 }
 
 /// Build the async SMTP transport with appropriate auth and security.
@@ -527,6 +550,7 @@ mod tests {
             auth_method: AuthMethod::Password,
             save_sent: None,
             from_email: from_email.map(str::to_owned),
+            from_addresses: None,
             from_name: from_name.map(str::to_owned),
         }
     }
@@ -545,6 +569,82 @@ mod tests {
             references: None,
             attachments: vec![],
         }
+    }
+
+    #[test]
+    fn identity_reply_cc_wire() {
+        let mut c = compose_from("shop@example.com".into());
+        c.cc = std::mem::take(&mut c.to);
+        let m = build_message(&c, false).unwrap();
+        assert_eq!(m.envelope().to().len(), 1);
+        assert_eq!(m.envelope().to()[0].to_string(), "a@example.com");
+        assert_eq!(m.headers().get_raw("Cc"), Some("a@example.com"));
+        assert!(
+            !String::from_utf8(m.formatted())
+                .unwrap()
+                .lines()
+                .any(|l| l.starts_with("To:"))
+        );
+    }
+
+    #[test]
+    fn identity_composition_errors_do_not_disclose_sender() {
+        let address = "local@[127.0.0.1]";
+        let error = build_message(&compose_from(address.into()), false).unwrap_err();
+        assert!(matches!(error, AppError::InvalidInput(_)));
+        assert!(!error.to_string().contains(address));
+    }
+
+    #[test]
+    fn identity_policy_and_wire() {
+        use crate::identity::{choose, parse_list, required_sender, self_addresses};
+
+        let mut a = smtp_account(Some("old@example.net"), Some("Shop, West"));
+        assert!(choose(&a, Some("old@example.net")).is_err());
+        assert_eq!(
+            choose(&a, None).unwrap().as_deref(),
+            Some("old@example.net")
+        );
+        assert_eq!(
+            self_addresses(Some(&a), Some("imap@example.org")).unwrap(),
+            std::collections::BTreeSet::from(["old@example.net".to_owned()])
+        );
+        a.from_addresses = Some(parse_list("shop@example.com, notes@example.org").unwrap());
+        assert!(required_sender(&a, None).is_err());
+        assert!(choose(&a, Some(&a.user)).is_err());
+        assert!(choose(&a, Some("old@example.net")).is_err());
+        let own = self_addresses(Some(&a), Some("imap@example.org")).unwrap();
+        assert_eq!(
+            own,
+            std::collections::BTreeSet::from([
+                "shop@example.com".to_owned(),
+                "notes@example.org".to_owned(),
+                "old@example.net".to_owned(),
+                "login@example.com".to_owned(),
+                "imap@example.org".to_owned(),
+            ])
+        );
+        let addr = required_sender(&a, Some("NOTES@example.org")).unwrap();
+        assert_eq!(addr, "notes@example.org");
+        let msg = build_message(&compose_from(a.sender_header_for(&addr)), false).unwrap();
+        assert_eq!(msg.envelope().from().unwrap().to_string(), addr);
+        let bytes = msg.formatted();
+        let parsed = mailparse::parse_mail(&bytes).unwrap();
+        let field = parsed
+            .headers
+            .iter()
+            .find(|h| h.get_key().eq_ignore_ascii_case("From"))
+            .unwrap();
+        let list = mailparse::addrparse_header(field).unwrap();
+        assert!(
+            matches!(&list[0], mailparse::MailAddr::Single(m) if m.addr == addr && m.display_name.as_deref() == Some("Shop, West"))
+        );
+        assert!(
+            msg.headers()
+                .get_raw("Message-ID")
+                .unwrap()
+                .ends_with("@example.org>")
+        );
     }
 
     #[test]
@@ -735,7 +835,11 @@ mod tests {
             references: None,
             attachments: vec![],
         };
-        assert!(build_message(&comp, false).is_err());
+        for keep_bcc in [false, true] {
+            let error = build_message(&comp, keep_bcc).unwrap_err();
+            assert!(matches!(error, AppError::InvalidInput(_)));
+            assert!(!error.to_string().contains(&comp.from));
+        }
     }
 
     /// Helper to generate a real RFC822 blob at /tmp/mail-mcp-sample.eml so

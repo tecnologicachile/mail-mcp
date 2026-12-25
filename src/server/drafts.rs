@@ -22,8 +22,11 @@
 //! a draft. `MAIL_DRAFTS_ENABLED` therefore lets an agent prepare mail
 //! without being able to delete or send anything else.
 
+use std::time::Duration;
+
 use base64::Engine;
 use chrono::Utc;
+use tokio::time::timeout;
 use tracing::warn;
 
 use super::{
@@ -34,6 +37,7 @@ use super::{
 };
 use crate::config::ServerConfig;
 use crate::errors::{AppError, AppResult};
+use crate::identity::{choose, required_sender, validate_draft_sender};
 use crate::imap;
 use crate::message_id::MessageId;
 use crate::mime;
@@ -51,6 +55,8 @@ const MAX_DRAFT_LIST_LIMIT: usize = 50;
 const MAX_DRAFT_ID_CHARS: usize = 1024;
 /// Flags set on drafts appended over IMAP
 const IMAP_DRAFT_FLAGS: &str = "\\Draft \\Seen";
+
+mod edit;
 
 /// Where an account's drafts live
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -92,6 +98,7 @@ pub(super) fn draft_backend_for(config: &ServerConfig, account_id: &str) -> Opti
 
 /// Draft fields shared by `draft_create` and `draft_update`
 struct DraftContent {
+    sender_header: Option<String>,
     to: Vec<String>,
     cc: Vec<String>,
     bcc: Vec<String>,
@@ -107,6 +114,7 @@ struct DraftContent {
 impl From<DraftCreateInput> for DraftContent {
     fn from(input: DraftCreateInput) -> Self {
         Self {
+            sender_header: None,
             to: input.to,
             cc: input.cc,
             bcc: input.bcc,
@@ -124,6 +132,7 @@ impl From<DraftCreateInput> for DraftContent {
 impl From<DraftUpdateInput> for DraftContent {
     fn from(input: DraftUpdateInput) -> Self {
         Self {
+            sender_header: None,
             to: input.to,
             cc: input.cc,
             bcc: input.bcc,
@@ -180,9 +189,12 @@ impl MailImapServer {
         require_drafts_enabled(&self.config)?;
         validate_account_id(&input.account_id)?;
         let account_id = input.account_id.clone();
-        let content = DraftContent::from(input);
-        validate_draft_content(&content)?;
         let backend = self.draft_backend(&account_id)?;
+        let sender_header =
+            self.draft_sender(backend, &account_id, input.from_email.as_deref(), false)?;
+        let mut content = DraftContent::from(input);
+        content.sender_header = sender_header;
+        validate_draft_content(&content)?;
         let attachments = self.resolve_draft_attachments(&content.attachments)?;
 
         let created = self
@@ -218,16 +230,13 @@ impl MailImapServer {
         require_drafts_enabled(&self.config)?;
         validate_account_id(&input.account_id)?;
         validate_draft_id(&input.draft_id)?;
-        let account_id = input.account_id.clone();
-        let old_draft_id = input.draft_id.clone();
-        let content = DraftContent::from(input);
-        validate_draft_content(&content)?;
-        let backend = self.draft_backend(&account_id)?;
-        let attachments = self.resolve_draft_attachments(&content.attachments)?;
-
-        // Refuse before writing anything if the target is not a draft.
-        self.ensure_is_draft(backend, &account_id, &old_draft_id)
-            .await?;
+        let edit::PreparedEdit {
+            backend,
+            account_id,
+            old_draft_id,
+            content,
+            attachments,
+        } = self.prepare_edit(input).await?;
 
         // Create first, delete second: a failure in between leaves two
         // drafts, never zero.
@@ -363,6 +372,38 @@ impl MailImapServer {
                 "account '{account_id}' has no IMAP, EWS or Graph configuration for drafts"
             ))
         })
+    }
+
+    /// Native backends pick their own sender. For IMAP, only a strict
+    /// replacement with no explicit choice needs the stored From first.
+    fn draft_sender(
+        &self,
+        backend: DraftBackend,
+        id: &str,
+        choice: Option<&str>,
+        replacing: bool,
+    ) -> AppResult<Option<String>> {
+        if backend != DraftBackend::Imap {
+            if choice.is_some() {
+                return Err(AppError::invalid(
+                    "from_email is unsupported for EWS and Graph drafts",
+                ));
+            }
+            return Ok(None);
+        }
+        let Some(account) = self.config.smtp_accounts.get(id) else {
+            if choice.is_some() {
+                return Err(AppError::invalid("from_email requires an SMTP sender list"));
+            }
+            return Ok(Some(self.config.get_account(id)?.user.clone()));
+        };
+        if account.from_addresses.is_none() && choice.is_none() {
+            return Ok(Some(account.sender_header()));
+        }
+        if replacing {
+            return Ok(choose(account, choice)?.map(|address| account.sender_header_for(&address)));
+        }
+        super::compose_sender(account, choice).map(Some)
     }
 
     fn resolve_draft_attachments(
@@ -683,15 +724,6 @@ impl MailImapServer {
 
     // ─── IMAP backend ───────────────────────────────────────────────────────
 
-    /// From address for drafts of an IMAP account: the SMTP sender when the
-    /// account can send, otherwise the IMAP login.
-    fn imap_draft_from(&self, account_id: &str) -> AppResult<String> {
-        if let Some(smtp_config) = self.config.smtp_accounts.get(account_id) {
-            return Ok(smtp_config.sender_header());
-        }
-        Ok(self.config.get_account(account_id)?.user.clone())
-    }
-
     /// Name of the account's Drafts folder, creating `Drafts` when the
     /// account has none. Only for writing a new draft.
     async fn imap_drafts_folder_or_create(
@@ -758,28 +790,22 @@ impl MailImapServer {
         content: &DraftContent,
         attachments: &[ResolvedAttachment],
     ) -> AppResult<CreatedDraft> {
-        let composition = smtp::EmailComposition {
-            from: self.imap_draft_from(account_id)?,
-            to: content.to.clone(),
-            cc: content.cc.clone(),
-            bcc: content.bcc.clone(),
-            subject: content.subject.clone(),
-            body_text: content.body_text.clone(),
-            body_html: content.body_html.clone(),
-            reply_to: content.reply_to.clone(),
-            in_reply_to: content.in_reply_to.clone(),
-            references: content.references.clone(),
-            attachments: attachments
-                .iter()
-                .map(|a| smtp::EmailAttachment {
-                    filename: a.filename.clone(),
-                    content_type: a.content_type.clone(),
-                    content: a.content.clone(),
-                })
-                .collect(),
-        };
-        let rendered = smtp::render_draft(&composition)?;
+        let rendered = self.render_for_append(account_id, content, attachments)?;
+        self.append_rendered(
+            account_id,
+            rendered,
+            #[cfg(mail_draft_reply)]
+            false,
+        )
+        .await
+    }
 
+    async fn append_rendered(
+        &self,
+        account_id: &str,
+        rendered: smtp::SentMessage,
+        #[cfg(mail_draft_reply)] reply: bool,
+    ) -> AppResult<CreatedDraft> {
         let account = self.config.get_account(account_id)?;
         let mut session =
             imap::connect_authenticated(&self.config, account, self.token_manager.as_deref())
@@ -851,9 +877,11 @@ impl MailImapServer {
                 .await?;
         self.imap_ensure_drafts_mailbox(&mut session, &msg_id)
             .await?;
-        ensure_uidvalidity_matches_readwrite(&self.config, &mut session, &msg_id).await?;
+        // A BODY[] fallback must not mark a rejected draft as seen.
+        // imap_expunge_message selects read-write only after submission.
+        ensure_uidvalidity_matches_readonly(&self.config, &mut session, &msg_id).await?;
         let raw = imap::fetch_raw_message(&self.config, &mut session, msg_id.uid).await?;
-        let prepared = prepare_draft_for_send(&raw, &Utc::now().to_rfc2822())?;
+        let prepared = checked_draft(&raw, &Utc::now().to_rfc2822(), smtp_config)?;
 
         smtp::send_raw_email(
             smtp_config,
@@ -1002,6 +1030,20 @@ fn validate_draft_id(draft_id: &str) -> AppResult<()> {
     Ok(())
 }
 
+/// Explicit repair does not depend on the previous From. For inheritance,
+/// reselect the validated mailbox to restore its configured spelling.
+fn replacement_sender(
+    account: &smtp::SmtpAccountConfig,
+    choice: Option<&str>,
+    stored: &crate::mime::addresses::Headers<'_>,
+) -> AppResult<String> {
+    if let Some(sender) = choose(account, choice)? {
+        return Ok(sender);
+    }
+    let address = crate::identity::stored_sender(account, stored)?;
+    required_sender(account, Some(&address))
+}
+
 fn validate_draft_content(content: &DraftContent) -> AppResult<()> {
     validate_email_recipients(&content.to, "to")?;
     if !content.cc.is_empty() {
@@ -1071,8 +1113,58 @@ async fn imap_expunge_message(
     msg_id: &MessageId,
 ) -> AppResult<()> {
     ensure_uidvalidity_matches_readwrite(config, session, msg_id).await?;
-    imap::uid_store(config, session, msg_id.uid, "+FLAGS.SILENT (\\Deleted)").await?;
-    imap::uid_expunge(config, session, msg_id.uid).await
+    // async-imap's STORE and EXPUNGE streams stop at the tagged
+    // response without checking its status. Require OK for each command
+    // so a rejected deletion is reported after a successful save or send.
+    let uid = msg_id.uid;
+    for (operation, command) in [
+        (
+            "STORE",
+            format!("UID STORE {uid} +FLAGS.SILENT (\\Deleted)"),
+        ),
+        ("EXPUNGE", format!("UID EXPUNGE {uid}")),
+    ] {
+        timeout(
+            Duration::from_millis(config.socket_timeout_ms),
+            session.run_command_and_check_ok(command),
+        )
+        .await
+        .map_err(|_| AppError::Timeout(format!("UID {operation} timed out")))?
+        .map_err(|_| AppError::Internal(format!("UID {operation} failed for draft")))?;
+    }
+    Ok(())
+}
+
+type CheckedRecipients = std::collections::HashMap<&'static str, Vec<String>>;
+
+/// Authorize the same bytes used for SMTP without changing legacy preparation.
+fn checked_draft(
+    raw: &[u8],
+    date: &str,
+    account: &smtp::SmtpAccountConfig,
+) -> AppResult<PreparedDraft> {
+    if account.from_addresses.is_none() {
+        return prepare_draft_for_send(raw, date);
+    }
+    let (sender, headers) = validate_draft_sender(account, raw)?;
+    // Check all three names before walking the stored fields. A damaged name
+    // (such as Cc without its colon) must not disappear from the envelope.
+    let mut recipients = CheckedRecipients::new();
+    for name in ["to", "cc", "bcc"] {
+        if let Some(mailboxes) = headers.mailboxes(name)? {
+            recipients.insert(
+                name,
+                mailboxes.into_iter().map(|m| m.email.to_string()).collect(),
+            );
+        }
+    }
+    let prepared = prepare_with_recipients(raw, date, Some(recipients))?;
+    if prepared.envelope_from != sender {
+        return Err(AppError::invalid(
+            "draft sender differs from its envelope; use draft_update before sending",
+        ));
+    }
+    Ok(prepared)
 }
 
 /// Turn a stored draft into the bytes and envelope to send.
@@ -1082,6 +1174,14 @@ async fn imap_expunge_message(
 /// `Date` with `date`, and collects the envelope from `From`, `To`, `Cc` and
 /// `Bcc`.
 fn prepare_draft_for_send(raw: &[u8], date: &str) -> AppResult<PreparedDraft> {
+    prepare_with_recipients(raw, date, None)
+}
+
+fn prepare_with_recipients(
+    raw: &[u8],
+    date: &str,
+    mut checked: Option<CheckedRecipients>,
+) -> AppResult<PreparedDraft> {
     let header_end = find_header_end(raw).ok_or_else(|| {
         AppError::invalid("draft has no header/body separator; it is not a valid RFC822 message")
     })?;
@@ -1092,6 +1192,9 @@ fn prepare_draft_for_send(raw: &[u8], date: &str) -> AppResult<PreparedDraft> {
     let mut envelope_from = None;
     let mut recipients: Vec<String> = Vec::new();
     let mut message_id = None;
+    let inconsistent = || {
+        AppError::invalid("inconsistent draft recipient headers. Use draft_update before sending")
+    };
     for header in &parsed {
         let key = header.get_key().to_ascii_lowercase();
         match key.as_str() {
@@ -1099,7 +1202,12 @@ fn prepare_draft_for_send(raw: &[u8], date: &str) -> AppResult<PreparedDraft> {
                 envelope_from = header_addresses(header).into_iter().next();
             }
             "to" | "cc" | "bcc" => {
-                for addr in header_addresses(header) {
+                // Use each strictly checked list once, in the stored order.
+                let addresses = match &mut checked {
+                    Some(fields) => fields.remove(key.as_str()).ok_or_else(inconsistent)?,
+                    None => header_addresses(header),
+                };
+                for addr in addresses {
                     if !recipients.iter().any(|r| r.eq_ignore_ascii_case(&addr)) {
                         recipients.push(addr);
                     }
@@ -1110,6 +1218,9 @@ fn prepare_draft_for_send(raw: &[u8], date: &str) -> AppResult<PreparedDraft> {
             }
             _ => {}
         }
+    }
+    if checked.is_some_and(|fields| !fields.is_empty()) {
+        return Err(inconsistent());
     }
     let envelope_from =
         envelope_from.ok_or_else(|| AppError::invalid("draft has no From address"))?;
@@ -1206,6 +1317,247 @@ mod tests {
 
     const DATE: &str = "Tue, 13 Oct 2026 10:00:00 +0000";
 
+    fn strict_account() -> smtp::SmtpAccountConfig {
+        smtp::SmtpAccountConfig {
+            account_id: "default".to_owned(),
+            host: "smtp.example.com".to_owned(),
+            port: 587,
+            user: "me@example.com".to_owned(),
+            pass: None,
+            security: smtp::SmtpSecurity::Starttls,
+            auth_method: crate::config::AuthMethod::Password,
+            save_sent: None,
+            from_email: Some("old@example.net".to_owned()),
+            from_addresses: Some(vec![
+                "shop@example.com".to_owned(),
+                "notes@example.org".to_owned(),
+            ]),
+            from_name: Some("Test Sender".to_owned()),
+        }
+    }
+
+    #[test]
+    fn identity_replace_revoked() {
+        let a = strict_account();
+        for old in [
+            b"From: old@example.net\r\n\r\n".as_slice(),
+            b"Subject: No sender\r\n\r\n",
+            b"From: broken\r\n\r\n",
+            b"From: shop@example.com\r\nFrom: notes@example.org\r\n\r\n",
+            b"From: shop@example.com, notes@example.org\r\n\r\n",
+        ] {
+            let stored = crate::mime::addresses::Headers::parse(old).unwrap();
+            assert!(replacement_sender(&a, None, &stored).is_err());
+            assert_eq!(
+                replacement_sender(&a, Some("shop@example.com"), &stored).unwrap(),
+                "shop@example.com"
+            );
+        }
+        let old = b"From: Notes <NOTES@example.org>\r\n\r\n";
+        let stored = crate::mime::addresses::Headers::parse(old).unwrap();
+        assert_eq!(
+            replacement_sender(&a, None, &stored).unwrap(),
+            "notes@example.org"
+        );
+        assert!(replacement_sender(&a, Some("old@example.net"), &stored).is_err());
+
+        let s = MailImapServer::new(routing_test_config(), None);
+        for b in [DraftBackend::Graph, DraftBackend::Ews, DraftBackend::Imap] {
+            assert!(
+                s.draft_sender(b, "default", Some("shop@example.com"), false)
+                    .is_err()
+            );
+        }
+    }
+
+    #[test]
+    fn identity_replace_create_gate() {
+        let mut config = routing_test_config();
+        config
+            .smtp_accounts
+            .insert("default".to_owned(), strict_account());
+        let s = MailImapServer::new(config, None);
+        assert!(
+            s.draft_sender(DraftBackend::Imap, "default", None, false)
+                .is_err()
+        );
+        assert!(
+            s.draft_sender(DraftBackend::Imap, "default", None, true)
+                .unwrap()
+                .is_none()
+        );
+        for replacing in [true, false] {
+            let sender = s
+                .draft_sender(
+                    DraftBackend::Imap,
+                    "default",
+                    Some("SHOP@example.com"),
+                    replacing,
+                )
+                .unwrap();
+            assert_eq!(sender.as_deref(), Some("Test Sender <shop@example.com>"));
+            for b in [DraftBackend::Graph, DraftBackend::Ews] {
+                assert!(
+                    s.draft_sender(b, "default", None, replacing)
+                        .unwrap()
+                        .is_none()
+                );
+                assert!(
+                    s.draft_sender(b, "default", Some("shop@example.com"), replacing)
+                        .is_err()
+                );
+            }
+        }
+    }
+
+    fn identity_imap_config() -> ServerConfig {
+        let mut config = routing_test_config();
+        config.accounts.insert(
+            "default".to_owned(),
+            crate::config::AccountConfig {
+                account_id: "default".to_owned(),
+                host: "imap.example.com".to_owned(),
+                port: 993,
+                secure: true,
+                user: "imap@example.com".to_owned(),
+                pass: None,
+                auth_method: crate::config::AuthMethod::Password,
+            },
+        );
+        config
+    }
+
+    #[tokio::test]
+    async fn identity_replace_checks_choice_before_attachments_or_access() {
+        let mut config = identity_imap_config();
+        config
+            .smtp_accounts
+            .insert("default".to_owned(), strict_account());
+        let s = MailImapServer::new(config, None);
+        let mut args = serde_json::json!({
+            "to": ["reader@example.org"],
+            "subject": "Test",
+            "body_text": "Hello",
+            "in_reply_to": "<ref@example.org>",
+            "attachments": [{"content_base64": "!"}],
+        });
+        let create = serde_json::from_value(args.clone()).unwrap();
+        assert!(
+            matches!(s.draft_create_impl(create).await, Err(AppError::InvalidInput(m)) if m.contains("from_email"))
+        );
+
+        args["draft_id"] = serde_json::json!("imap:other:Drafts:1:1");
+        args["from_email"] = serde_json::json!("old@example.net");
+        let update = serde_json::from_value(args.clone()).unwrap();
+        assert!(
+            matches!(s.draft_update_impl(update).await, Err(AppError::InvalidInput(m)) if m.contains("from_email"))
+        );
+
+        args["from_email"] = serde_json::json!("shop@example.com");
+        let bad_attachment = serde_json::from_value(args.clone()).unwrap();
+        assert!(
+            matches!(s.draft_update_impl(bad_attachment).await, Err(AppError::InvalidInput(m)) if m.contains("base64"))
+        );
+
+        args["attachments"] = serde_json::json!([]);
+        let repair = serde_json::from_value(args).unwrap();
+        assert!(
+            matches!(s.draft_update_impl(repair).await, Err(AppError::InvalidInput(m)) if m.contains("account"))
+        );
+    }
+
+    #[test]
+    fn identity_replace_legacy_fallbacks() {
+        let mut config = identity_imap_config();
+        let mut account = strict_account();
+        account.from_addresses = None;
+        config.smtp_accounts.insert("legacy".to_owned(), account);
+        let s = MailImapServer::new(config, None);
+        for replacing in [true, false] {
+            for (id, expected) in [
+                ("default", "imap@example.com"),
+                ("legacy", "Test Sender <old@example.net>"),
+            ] {
+                assert_eq!(
+                    s.draft_sender(DraftBackend::Imap, id, None, replacing)
+                        .unwrap()
+                        .as_deref(),
+                    Some(expected)
+                );
+                assert!(
+                    s.draft_sender(DraftBackend::Imap, id, Some("shop@example.com"), replacing)
+                        .is_err()
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn identity_stored_same_bytes() {
+        let a = strict_account();
+        for from in [
+            "",
+            "From: old@example.net\r\n",
+            "From: shop@example.com, x@y\r\n",
+            "From: shop@example.com\r\nFROM: shop@example.com\r\n",
+            "From: group:shop@example.com;\r\n",
+            "From: shop@example.com, bad\r\n",
+            "From: Shop <shop@example.com> trailing\r\n",
+            "From: shop@example.com,\r\n",
+        ] {
+            let raw = format!("{from}To: a@example.org\r\n\r\nHi");
+            let err = checked_draft(raw.as_bytes(), DATE, &a).unwrap_err();
+            assert!(matches!(err, AppError::InvalidInput(_)));
+            assert!(err.to_string().contains("draft_update"));
+            assert!(!err.to_string().contains('@'));
+        }
+        let p = checked_draft(
+            b"From: Shop <SHOP@example.com>\r\nBcc: x@y\r\nMessage-ID: <a@b>\r\n\r\nHi",
+            DATE,
+            &a,
+        )
+        .unwrap();
+        assert_eq!(p.envelope_from, "SHOP@example.com");
+        assert_eq!(p.recipients, ["x@y"]);
+        assert_eq!(p.message_id.as_deref(), Some("<a@b>"));
+        let text = String::from_utf8(p.rfc822).unwrap();
+        assert!(text.contains("From: Shop <SHOP@example.com>\r\n"));
+        assert!(text.contains(&format!("Date: {DATE}\r\n")));
+        assert!(!text.contains("Bcc:"));
+    }
+
+    #[test]
+    fn identity_stored_preserves_display_name_spacing() {
+        let raw = b"From: West  Shop <shop@example.com>\r\nTo: a@example.org\r\n\r\nHi";
+        let draft = checked_draft(raw, DATE, &strict_account()).unwrap();
+        assert_eq!(draft.envelope_from, "shop@example.com");
+        assert!(draft.rfc822.ends_with(raw));
+    }
+
+    #[test]
+    fn identity_stored_checked_draft_controls() {
+        let account = strict_account();
+        for comment in ["(x\0y)", "(x\ry)", "(x\\\0y)", "(x\\\ry)"] {
+            let raw = format!("From: shop@example.com {comment}\r\nTo: a@example.org\r\n\r\nHi");
+            let err = checked_draft(raw.as_bytes(), DATE, &account).unwrap_err();
+            assert!(matches!(err, AppError::InvalidInput(_)));
+        }
+        let raw = b"From: shop@example.com\r\n\t(x\t y)\r\nTo: a@example.org\r\n\r\nHi";
+        let draft = checked_draft(raw, DATE, &account).unwrap();
+        assert_eq!(draft.envelope_from, "shop@example.com");
+        assert!(draft.rfc822.ends_with(raw));
+    }
+
+    #[test]
+    fn identity_stored_legacy_uses_existing_preparation() {
+        let mut account = strict_account();
+        account.from_addresses = None;
+        let raw = b"From: old@example.net\r\nTo: a@example.org\r\n\r\nHi";
+        let p = checked_draft(raw, DATE, &account).unwrap();
+        assert_eq!(p.envelope_from, "old@example.net");
+        assert_eq!(p.rfc822, prepare_draft_for_send(raw, DATE).unwrap().rfc822);
+    }
+
     fn prepared(raw: &str) -> PreparedDraft {
         prepare_draft_for_send(raw.as_bytes(), DATE).expect("draft prepares")
     }
@@ -1240,6 +1592,7 @@ mod tests {
             auth_method: crate::config::AuthMethod::Password,
             save_sent: None,
             from_email: None,
+            from_addresses: None,
             from_name: Some("Łukasz Żółć".to_owned()),
         };
         let draft = smtp::render_draft(&smtp::EmailComposition {
@@ -1539,6 +1892,7 @@ mod tests {
                 auth_method: crate::config::AuthMethod::Password,
                 save_sent: Some(true),
                 from_email: None,
+                from_addresses: None,
                 from_name: None,
             },
         );
@@ -1547,6 +1901,7 @@ mod tests {
 
     fn draft_input(subject: &str, body: &str) -> DraftCreateInput {
         DraftCreateInput {
+            from_email: None,
             account_id: "default".to_owned(),
             to: vec!["test@localhost".to_owned()],
             cc: vec![],
@@ -1612,6 +1967,7 @@ mod tests {
         // Update: new id, old one gone
         let (_, updated) = server
             .draft_update_impl(DraftUpdateInput {
+                from_email: None,
                 account_id: "default".to_owned(),
                 draft_id: first_id.clone(),
                 to: vec!["test@localhost".to_owned()],
@@ -1784,6 +2140,7 @@ mod tests {
 
         let (_, updated) = server
             .draft_update_impl(DraftUpdateInput {
+                from_email: None,
                 account_id: account_id.clone(),
                 draft_id: first_id.clone(),
                 to: vec![to.clone()],

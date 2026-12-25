@@ -307,6 +307,10 @@ pub(crate) fn segments_with_suffix(settings: &Settings, prefix: &str, suffix: &s
     segments
 }
 
+pub(crate) fn is_sender_list(key: &str) -> bool {
+    is_scoped_key(key, "MAIL_SMTP_", &["FROM_ADDRESSES"])
+}
+
 pub(crate) fn is_config_key(key: &str) -> bool {
     GLOBAL_KEYS.contains(&key) || is_account_env_key(key)
 }
@@ -717,9 +721,9 @@ fn apply_env_overrides(
                 "environment variable {key} contains non-unicode data"
             )));
         };
-        // An empty or whitespace-only value is unset: the file or default
-        // stands, and the key is not reported as an override.
-        if value.trim().is_empty() {
+        // Blank sender lists must reach validation. Dropping one could
+        // silently re-enable the login address or a lower-priority list.
+        if value.trim().is_empty() && !is_sender_list(key) {
             continue;
         }
         overrides.push(key.to_owned());
@@ -772,13 +776,15 @@ fn mail_settings_from_dotenv_bytes(bytes: &[u8]) -> Settings {
 
 /// First occurrence of each key wins, including an empty one. A parse error
 /// keeps the keys already read and drops the rest. Recognized keys whose
-/// value is empty or whitespace are then unset.
+/// value is empty or whitespace are then unset, except for sender lists.
 fn mail_settings_from_dotenv_iter<I, E>(entries: I) -> Settings
 where
     I: IntoIterator<Item = Result<(String, String), E>>,
 {
     let mut settings = dotenv_entries(entries);
-    settings.retain(|key, value| is_config_key(key) && !value.trim().is_empty());
+    settings.retain(|key, value| {
+        is_config_key(key) && (!value.trim().is_empty() || is_sender_list(key))
+    });
     settings
 }
 
@@ -1136,6 +1142,7 @@ const SMTP_ENV_SUFFIXES: &[&str] = &[
     "SECURE",
     "SAVE_SENT",
     "FROM_EMAIL",
+    "FROM_ADDRESSES",
     "FROM_NAME",
 ];
 const OAUTH_ENV_SUFFIXES: &[&str] = &["PROVIDER", "CLIENT_ID", "CLIENT_SECRET", "REFRESH_TOKEN"];
@@ -1308,6 +1315,11 @@ const SMTP_FIELDS: &[Field] = &[
         kind: ValueKind::String,
     },
     Field {
+        name: "from_addresses",
+        env_suffix: "FROM_ADDRESSES",
+        kind: ValueKind::String,
+    },
+    Field {
         name: "from_name",
         env_suffix: "FROM_NAME",
         kind: ValueKind::String,
@@ -1413,6 +1425,50 @@ mod tests {
 
     fn no_env() -> Vec<(OsString, OsString)> {
         Vec::new()
+    }
+
+    #[test]
+    fn identity_activation_blank_wins() {
+        let key = "MAIL_SMTP_WORK__FROM_ADDRESSES";
+        let f = parsed(
+            "[accounts.work_.smtp]\nhost='smtp.example.org'\nuser='u@example.org'\nfrom_addresses='shop@example.com'\n",
+        );
+        let r = f
+            .resolve_from(Settings::new(), [(key.into(), "  ".into())])
+            .unwrap();
+        assert_eq!(r.values[key], "  ");
+        assert!(crate::config::ServerConfig::load(&r.values).is_err());
+        let dotenv = mail_settings_from_dotenv_bytes(
+            b"MAIL_SMTP_WORK__FROM_ADDRESSES=\nMAIL_SMTP_WORK__FROM_ADDRESSES=shop@example.com\nMAIL_SMTP_WORK__FROM_NAME=  \n",
+        );
+        assert_eq!(dotenv[key], "");
+        assert!(!dotenv.contains_key("MAIL_SMTP_WORK__FROM_NAME"));
+        let r = f
+            .resolve_from(Settings::new(), [(key.into(), "notes@example.org".into())])
+            .unwrap();
+        let cfg = crate::config::ServerConfig::load(&r.values).unwrap();
+        assert_eq!(
+            cfg.smtp_accounts["work_"].from_addresses.as_ref().unwrap(),
+            &["notes@example.org"]
+        );
+    }
+
+    #[test]
+    fn identity_activation_toml() {
+        let f = parsed(
+            "[accounts.work.smtp]\nhost='smtp.example.org'\nuser='u@example.org'\nfrom_addresses='Shop@example.com, notes@example.org'\n",
+        );
+        let r = f.resolve_from(Settings::new(), no_env()).unwrap();
+        let cfg = crate::config::ServerConfig::load(&r.values).unwrap();
+        assert_eq!(
+            cfg.smtp_accounts["work"].from_addresses.as_ref().unwrap(),
+            &["Shop@example.com", "notes@example.org"]
+        );
+        assert!(
+            parsed("[accounts.work.smtp]\nfrom_addresses=['shop@example.com']\n")
+                .resolve_from(Settings::new(), no_env())
+                .is_err()
+        );
     }
 
     #[test]

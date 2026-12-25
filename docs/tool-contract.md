@@ -390,6 +390,7 @@ Guard: every operation on an existing `draft_id` checks that it is a draft befor
 
 `draft_create` input:
 - `account_id` (optional)
+- [`from_email?`](sender-identities.md#imap-drafts) (required for IMAP with an SMTP sender list, even with threading headers)
 - `to` (1..50), `cc?`, `bcc?` (max 50 each)
 - `subject` (1..998 chars)
 - `body_text?`, `body_html?` (at least one)
@@ -402,7 +403,10 @@ Output `data`: `status` (`ok|partial`), `issues`, `account_id`, `backend`, `draf
 
 Output `data`: `status`, `issues`, `account_id`, `backend`, `draft_id` (new), `previous_draft_id`, `previous_draft_removed`, `message_id`.
 
-`draft_send` input: `account_id`, `draft_id`.
+For IMAP with an SMTP sender list, `draft_update` with omitted or null `from_email` inherits a currently authorized sender from the IMAP draft. Supply a listed `from_email` to repair a missing, malformed or revoked From. The original draft must still exist and meet the recipient rules. See [IMAP drafts](sender-identities.md#imap-drafts).
+
+`draft_send` input: `account_id`, `draft_id`. All backends reject a `from_email` key, even `null`, before network access. The MCP parameter decoder reports this as `result.isError: true`. Other unknown keys are ignored. To change the sender, use `draft_update` and review the replacement before sending it.
+- With an SMTP sender list, IMAP requires exactly one stored `From` field with one authorized mailbox. Groups, malformed values, missing or repeated fields and revoked addresses fail before submission and leave the draft intact. The envelope uses the stored address, preserving its spelling. Without a list, existing sender behavior is unchanged.
 - IMAP: sends the stored bytes through SMTP with `Bcc` removed and `Date` refreshed (envelope from `From`, `To`, `Cc`, `Bcc`), archives them to Sent when `should_save_sent` applies, then removes the draft. Failures after the message is sent are reported in `issues` (`status: partial`), never raised, so the caller does not send twice.
 - EWS: `SendItem`, saved to Sent Items. Graph: `/send`, filed in Sent Items.
 
@@ -425,8 +429,9 @@ Output `data`: `status`, `issues`, `account_id`, `backend`, `draft_id`, `message
 
 These names also identify the environment equivalents of
 [TOML fields](advanced-configuration.md#supported-fields). Recognized process
-variables override matching file fields. An empty or whitespace-only value
-counts as unset.
+variables override matching file fields. Empty or whitespace-only values
+normally count as unset. A blank SMTP sender list retains its precedence
+and fails validation if it wins.
 
 Configuration file selection:
 
@@ -460,6 +465,7 @@ Per account:
 - `MAIL_OAUTH2_<ACCOUNT>_CLIENT_SECRET` (optional; missing, empty or `none` = public client, no `client_secret` in the refresh)
 - `MAIL_OAUTH2_<ACCOUNT>_ACCESS_TOKEN` (optional; environment or `.env` only, not a TOML field): host-managed access token used as is for IMAP/SMTP XOAUTH2, never refreshed. A rejected token fails with `auth_failed`; the message names the variable and never contains the token
 
+- `MAIL_SMTP_<ID>_FROM_ADDRESSES` (optional, TOML `from_addresses`): comma-separated authorized bare addresses for the matching SMTP host. An override replaces the entire list. Only listed addresses can send, even if the login or legacy override is a mailbox. Remove the key to restore legacy behavior. Provider aliases are never discovered automatically. See [sender selection for SMTP tools and drafts](sender-identities.md).
 - `MAIL_SMTP_<ACCOUNT>_FROM_NAME` (optional): display name for the From header of SMTP sends, replies and forwards and of IMAP drafts (Graph and EWS use the mailbox's own name); at most 200 characters, no control characters
 
 Server-wide:

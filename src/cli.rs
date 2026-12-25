@@ -40,6 +40,7 @@ including when HOME is unset. A config file disables .env discovery. \
 Config and account commands need --config, MAIL_CONFIG_FILE, or a home directory. \
 Environment variables override file settings.\n\n\
 Secrets are requested on the terminal and are never accepted as arguments.",
+    after_long_help = crate::SMTP_IDENTITIES_HELP,
     propagate_version = true
 )]
 pub(crate) struct Cli {

@@ -249,15 +249,22 @@ The repository publishes GitHub Release archives/installers via cargo-dist.
   config/account commands require a home directory or explicit path. Keep
   schema/precedence docs in `docs/advanced-configuration.md` aligned with
   `src/config_file.rs`.
-- `MAIL_SMTP_<ID>_FROM_EMAIL`: optional sender address override. When the
-  SMTP auth username (`_USER`) differs from the desired From address (e.g.
-  shared/group mailboxes where auth uses a personal account but the From
-  should be the group address), set this to the group address. When unset,
-  the From address defaults to `_USER`. Affects send, reply, and forward.
+- `MAIL_SMTP_<ID>_FROM_EMAIL`: legacy sender override (such as a shared
+  mailbox). Without a sender list, `effective_from()` uses this address or
+  falls back to `_USER`. Keep validating this setting in both modes.
+- `MAIL_SMTP_<ID>_FROM_ADDRESSES` (TOML `from_addresses`): opt-in list of
+  bare addresses for one SMTP host. Replace the whole list on override.
+  Preserve blank values through process and dotenv filtering so validation
+  fails. Only removal restores legacy mode. Keep authorization separate from
+  reply-all self recognition in `src/identity.rs`. Require an explicit listed
+  `from_email` for new mail, forwards and ordinary IMAP draft creation.
+  Only replies infer a unique To/Cc match. Validate stored IMAP senders on
+  inheritance and send. Use `draft_update` for explicit repairs. EWS and
+  Graph drafts retain native sender handling. Never probe provider aliases.
 - `MAIL_SMTP_<ID>_FROM_NAME`: optional display name for the From header
-  (`SmtpAccountConfig::sender_header`, which lettre quotes and RFC 2047
-  encodes). Max 200 characters, no control characters. TOML field `from_name`.
-  `effective_from()` stays the bare address for envelopes and self-matching.
+  (`SmtpAccountConfig::sender_header_for`, quoted and encoded by lettre).
+  Max 200 characters, no control characters. TOML field `from_name`. The
+  shared name and stored headers can reveal identity across addresses.
 - `MAIL_ATTACHMENT_DOWNLOAD_DIR`: root for `imap_get_attachment` (default: the
   system temp dir). The tool's `output_dir` is untrusted and confined to it by
   `resolve_download_dir` in `src/server.rs`; never let it override the root.

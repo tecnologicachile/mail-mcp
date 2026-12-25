@@ -69,10 +69,10 @@ Arguments the server does not recognize do not stop it: with no `config` or
 `accounts` subcommand, it starts and names the ignored options in a warning on
 stderr. A mistyped `config` or `accounts` command still fails with usage text.
 
-An empty or whitespace-only `MAIL_*` value counts as unset, in the process
-environment and in `.env`: the TOML value or the built-in default applies. A
-blank `MAIL_ATTACHMENT_UPLOAD_DIR=` left in an MCP client entry therefore does
-not remove a directory restriction set in the file.
+Empty or whitespace-only process and `.env` values normally count as unset.
+For example, a blank `MAIL_ATTACHMENT_UPLOAD_DIR=` leaves a TOML directory
+restriction in place. The exception is `MAIL_SMTP_<ID>_FROM_ADDRESSES`.
+A blank value takes its normal precedence and fails validation if it wins.
 
 With neither `HOME` nor `USERPROFILE` and no explicit path, the MCP server can
 still start from environment variables and the legacy `.env` fallback.
@@ -292,10 +292,32 @@ Environment prefix: `MAIL_SMTP_<ID>_`, with uppercase `ID`.
 | `pass` | string | Optional in configuration; supply for password authentication, omit for OAuth2 | `PASS` |
 | `security` | string | `"starttls"`; also `"tls"` (alias `"ssl"`) or `"plain"` (alias `"none"`). Plaintext is only suitable for trusted networks | `SECURE` |
 | `save_sent` | boolean | Unset; falls back to `settings.smtp_save_sent`, then `false` for Gmail/Zoho and `true` for other hosts | `SAVE_SENT` |
-| `from_email` | string | Defaults to `user`; optional sender-address override, validated when set | `FROM_EMAIL` |
+| `from_email` | string | Legacy sender override, defaults to `user` without a sender list. Validated in both modes | `FROM_EMAIL` |
+| `from_addresses` | string | Unset. Comma-separated list of authorized bare senders | `FROM_ADDRESSES` |
 | `from_name` | string | Unset; display name for the From header, at most 200 characters, no control characters | `FROM_NAME` |
 
 The TOML key is `security`, not `secure`, for SMTP.
+
+To restrict an existing account, set
+`from_addresses = "shop@example.com,notes@example.org"` in its SMTP table.
+The process variable replaces the whole list. The same account must have a
+nonempty SMTP host. Even one address enables strict selection. Remove the
+key from all active sources to restore legacy behavior.
+
+Separate addresses with commas and optional spaces. Empty entries, display
+names, groups, control characters and duplicates are invalid. Each address
+must work in both the SMTP envelope and the From header. Bracketed IP
+domains such as `local@[127.0.0.1]` are unsupported. Matching ignores
+ASCII case across the whole address and preserves dots and tags.
+Only listed addresses may send, including when `user` or `from_email` is a
+valid email address. SMTP authentication stays unchanged.
+
+Supply the tool argument `from_email` for new mail, forwards and ordinary
+IMAP draft creation. A reply can infer one distinct match from the original To and Cc.
+Use `draft_update` to repair an unlisted IMAP draft sender before sending.
+Graph and EWS drafts keep their native identities. Providers may reject or
+rewrite a sender. The shared `from_name` and existing headers may identify
+the account. See [sender selection](sender-identities.md).
 
 #### `[accounts.ID.oauth2]` and `[accounts.ID.graph_oauth2]`
 
