@@ -719,13 +719,124 @@ pub struct SmtpForwardMessageInput {
     /// Separate field from `body_html`: never concatenate the two or wrap
     /// content in pseudo-tags like `<body_text>`; the server rejects them.
     pub body_text: Option<String>,
-    /// Optional cover note (HTML). Unlike `body_text`, this is sent as-is
-    /// — the original message is NOT auto-quoted into the HTML part. If you
-    /// need an HTML forward with the original embedded, compose it yourself
-    /// and use `smtp_send_message`.
-    /// Separate field from `body_text`: pass the HTML itself, never wrapped
-    /// in pseudo-tags like `<body_html>`; the server rejects them.
+    /// Optional HTML sent as supplied in legacy mode. In complete mode this is
+    /// a separate cover note, cleaned and followed by the quoted original.
+    /// Never wrap either body field in tool-call tags.
     pub body_html: Option<String>,
+    /// Set true to include original HTML, inline images and attachments.
+    /// Default false quotes only the original text and includes no files.
+    #[serde(default)]
+    pub include_original_content: bool,
+    /// Optional fingerprint from smtp_preview_forward. Changes require a new preview.
+    #[serde(
+        default,
+        deserialize_with = "present_forward_fingerprint",
+        skip_serializing_if = "Option::is_none"
+    )]
+    #[schemars(with = "String")]
+    pub preview_fingerprint: Option<String>,
+    // Keep permitting future send arguments, but never silently ignore a requested identity.
+    #[cfg(not(mail_identity))]
+    #[serde(
+        default,
+        rename = "from_email",
+        deserialize_with = "reject_forward_sender"
+    )]
+    #[schemars(skip)]
+    _unsupported_sender: (),
+}
+
+#[cfg(not(mail_identity))]
+fn reject_forward_sender<'de, D: serde::Deserializer<'de>>(_: D) -> Result<(), D::Error> {
+    Err(serde::de::Error::custom(
+        "from_email is unavailable for forwarding on this server",
+    ))
+}
+
+// Only omission opts out of the check. An explicit null must not bypass approval.
+fn present_forward_fingerprint<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> Result<Option<String>, D::Error> {
+    String::deserialize(d).map(Some)
+}
+
+/// Read-only preview of a forward. Repeat the same inputs with each next_cursor.
+#[derive(Debug, Clone, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct SmtpPreviewForwardInput {
+    /// Account identifier (defaults to "default").
+    #[serde(default = "default_account_id")]
+    pub account_id: String,
+    /// Stable message ID of the message to forward.
+    pub message_id: String,
+    /// Forward recipients (1..50).
+    pub to: Vec<String>,
+    /// Optional plain cover note before the quoted original.
+    pub body_text: Option<String>,
+    /// Optional HTML sent as supplied in legacy mode or cleaned and placed
+    /// above the quoted original in complete mode. Keep body fields separate.
+    pub body_html: Option<String>,
+    /// Set true to include original HTML, inline images and attachments.
+    /// Default false quotes only the original text and includes no files.
+    #[serde(default)]
+    pub include_original_content: bool,
+    /// Bare sender address. Required when an authorized sender list is configured.
+    /// Omit for accounts using the legacy sender. A blank string is invalid.
+    #[cfg(mail_identity)]
+    pub from_email: Option<String>,
+    /// Omit for the first page. Otherwise pass the previous page's next_cursor.
+    pub cursor: Option<String>,
+}
+
+impl From<SmtpPreviewForwardInput> for SmtpForwardMessageInput {
+    fn from(input: SmtpPreviewForwardInput) -> Self {
+        Self {
+            account_id: input.account_id,
+            message_id: input.message_id,
+            to: input.to,
+            body_text: input.body_text,
+            body_html: input.body_html,
+            include_original_content: input.include_original_content,
+            preview_fingerprint: None,
+            #[cfg(mail_identity)]
+            from_email: input.from_email,
+            #[cfg(not(mail_identity))]
+            _unsupported_sender: (),
+        }
+    }
+}
+
+/// One read-only page of the prepared forward. Reassemble all pages before review.
+#[derive(Debug, Clone, Serialize, JsonSchema)]
+pub struct ForwardPage {
+    pub status: String,
+    pub account_id: String,
+    pub source_message_id: String,
+    pub include_original_content: bool,
+    pub send_enabled: bool,
+    pub from: String,
+    pub envelope_from: String,
+    pub to: Vec<String>,
+    pub cc: Vec<String>,
+    pub bcc: Vec<String>,
+    pub subject: String,
+    pub body_text: String,
+    pub body_html: Option<String>,
+    pub attachments: Vec<ForwardFile>,
+    pub fingerprint: String,
+    pub page: usize,
+    pub next_cursor: Option<String>,
+}
+
+/// Outgoing part metadata only, in MIME order.
+#[derive(Debug, Clone, Serialize, JsonSchema)]
+pub struct ForwardFile {
+    pub filename: String,
+    pub media_type: String,
+    pub size_bytes: usize,
+    pub cid: Option<String>,
+    pub disposition: String,
+    pub origin: String,
 }
 
 /// Input: verify SMTP account connectivity

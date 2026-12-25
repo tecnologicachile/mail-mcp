@@ -11,6 +11,8 @@ use mailparse::{DispositionType, MailHeader, ParsedMail};
 use crate::errors::{AppError, AppResult};
 use crate::models::AttachmentInfo;
 
+pub(crate) mod source;
+
 /// Parsed message representation
 ///
 /// Contains extracted headers, body content, and attachment metadata.

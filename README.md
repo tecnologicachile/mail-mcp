@@ -742,7 +742,7 @@ Microsoft blocks SMTP on personal accounts. Use Graph API instead:
 
 Get your token in 1 minute with device code flow. See [Account Setup Guide](docs/account-setup.md).
 
-## 37 MCP Tools
+## MCP Tools
 
 ### Read (10 tools)
 
@@ -775,15 +775,23 @@ Get your token in 1 minute with device code flow. See [Account Setup Guide](docs
 | `imap_bulk_delete` | Delete up to 500 at once |
 | `imap_bulk_update_flags` | Flag up to 500 at once |
 
-### Send (5 tools)
+### Send (6 tools)
 
 | Tool | What it does |
 |------|-------------|
 | `smtp_send_message` | Send email (text/HTML, CC/BCC) |
 | `smtp_reply_message` | Reply with threading headers |
-| `smtp_forward_message` | Forward with original inline |
+| `smtp_preview_forward` | Review a forward page by page without sending or saving it |
+| `smtp_forward_message` | Quote text by default. Set `include_original_content: true` for original HTML, inline images and attachments |
 | `smtp_verify_account` | Test SMTP connectivity |
 | `graph_send_message` | Send via Microsoft Graph API (with reply threading) |
+
+For a [checked forward](docs/tool-contract.md#smtp-forwarding), discover both tools
+and their input fields with `tools/list`. Upgrade if support is missing. Never
+test support by sending. Collect every preview page, show the full message and
+file list, then send the approved inputs with `preview_fingerprint`. By default
+the server sends your HTML as supplied and omits files. In complete mode,
+supply only cover notes. The server appends the original and sanitizes HTML.
 
 ### EWS — Exchange Web Services (3 tools)
 
@@ -817,7 +825,7 @@ scope.
 
 ### Attachments
 
-Send files with any send tool. Two modes:
+Tools with an `attachments` list accept either of these forms.
 
 ```json
 // Large files — MCP reads from disk (recommended)
@@ -827,7 +835,7 @@ Send files with any send tool. Two modes:
 "attachments": [{"filename": "note.txt", "content_type": "text/plain", "content_base64": "SGVsbG8="}]
 ```
 
-Filename and MIME type are auto-detected from the file path. Reply with `include_original_attachments: true` to forward original attachments.
+Filename and MIME type are auto-detected from the file path. Use `include_original_attachments: true` for replies. Forwarding takes files from the original only, with `include_original_content: true`.
 
 **Downloading** an attachment from a received message: use `imap_get_attachment`
 with the `message_id` and a `part_id` (from `imap_get_message`) or `filename`.

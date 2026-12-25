@@ -18,9 +18,12 @@ async-imap = { version = "0.11.2", default-features = false, features = ["runtim
 base64 = "0.22.1"
 chrono = { version = "0.4.42", default-features = false, features = ["clock", "std"] }
 dotenvy = "0.15.7"
+encoding_rs = "0.8.35"
 futures = "0.3.31"
+html5ever = "0.40.1"
 lettre = { version = "0.11", default-features = false, features = ["tokio1-rustls-tls", "smtp-transport", "builder", "hostname"] }
 mailparse = "0.16.1"
+markup5ever_rcdom = "0.40.1"
 pdf-extract = "0.12.1"
 quick-xml = "0.42"
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json"] }
@@ -56,4 +59,5 @@ inherits = "release"
 lto = "thin"
 
 [dev-dependencies]
+quoted_printable = "0.5.1"
 rcgen = { version = "0.14.11", default-features = false, features = ["ring", "pem"] }
