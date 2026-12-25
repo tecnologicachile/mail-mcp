@@ -179,6 +179,24 @@ pub async fn send_email(
     composition: &EmailComposition,
 ) -> AppResult<SentMessage> {
     let message = build_message(composition, false)?;
+    send_built(
+        smtp_config,
+        token_manager,
+        connect_timeout_ms,
+        send_timeout_ms,
+        message,
+    )
+    .await
+}
+
+/// Submit the exact message whose composition was checked by the caller.
+pub(crate) async fn send_built(
+    smtp_config: &SmtpAccountConfig,
+    token_manager: Option<&TokenManager>,
+    connect_timeout_ms: u64,
+    send_timeout_ms: u64,
+    message: Message,
+) -> AppResult<SentMessage> {
     let message_id = message
         .headers()
         .get_raw("Message-ID")
@@ -300,14 +318,47 @@ pub async fn verify_smtp(
 
 // ─── Internals ───────────────────────────────────────────────────────────────
 
+struct NormalizedContent {
+    text: Option<String>,
+    html: Option<String>,
+    attachments: Vec<SinglePart>,
+}
+
+fn normalize_content(comp: &EmailComposition) -> AppResult<NormalizedContent> {
+    let mut attachments = Vec::with_capacity(comp.attachments.len());
+    for file in &comp.attachments {
+        let content_type = ContentType::parse(&file.content_type)
+            .or_else(|_| ContentType::parse("application/octet-stream"))
+            .map_err(|_| AppError::Internal("cannot set attachment media type".into()))?;
+        attachments.push(
+            lettre::message::Attachment::new(file.filename.clone())
+                .body(file.content.clone(), content_type),
+        );
+    }
+    Ok(NormalizedContent {
+        text: comp.body_text.as_deref().map(sanitize_cdata),
+        html: comp.body_html.as_deref().map(sanitize_cdata),
+        attachments,
+    })
+}
+
 /// Build a lettre Message from composition parameters.
 ///
 /// `keep_bcc` keeps the `Bcc` header in the serialized message (drafts);
 /// sent messages drop it so blind recipients stay hidden.
 fn build_message(comp: &EmailComposition, keep_bcc: bool) -> AppResult<Message> {
-    let from_mailbox: Mailbox = comp.from.parse().map_err(|e| {
-        AppError::InvalidInput(format!("invalid From address '{}': {e}", comp.from))
-    })?;
+    build_normalized_message(comp, normalize_content(comp)?, keep_bcc)
+}
+
+fn build_normalized_message(
+    comp: &EmailComposition,
+    content: NormalizedContent,
+    keep_bcc: bool,
+) -> AppResult<Message> {
+    let from_mailbox: Mailbox = comp
+        .from
+        .parse()
+        .map_err(|_| AppError::invalid("invalid From address"))?;
 
     let message_id = generate_message_id(from_mailbox.email.as_ref());
     let mut builder: MessageBuilder = Message::builder()
@@ -355,32 +406,27 @@ fn build_message(comp: &EmailComposition, keep_bcc: bool) -> AppResult<Message> 
         builder = builder.references(references.clone());
     }
 
-    // Sanitize CDATA artifacts from body text (Zoho bug: ]]> leaks into plain text)
-    let body_text = comp.body_text.as_ref().map(|t| sanitize_cdata(t));
-    let body_html = comp.body_html.as_ref().map(|h| sanitize_cdata(h));
-
-    // Build body part
-    let body_part = match (&body_text, &body_html) {
+    let body_part = match (content.text, content.html) {
         (Some(text), Some(html)) => MultiPart::alternative()
             .singlepart(
                 SinglePart::builder()
                     .content_type(ContentType::TEXT_PLAIN)
-                    .body(text.clone()),
+                    .body(text),
             )
             .singlepart(
                 SinglePart::builder()
                     .content_type(ContentType::TEXT_HTML)
-                    .body(html.clone()),
+                    .body(html),
             ),
         (Some(text), None) => MultiPart::alternative().singlepart(
             SinglePart::builder()
                 .content_type(ContentType::TEXT_PLAIN)
-                .body(text.clone()),
+                .body(text),
         ),
         (None, Some(html)) => MultiPart::alternative().singlepart(
             SinglePart::builder()
                 .content_type(ContentType::TEXT_HTML)
-                .body(html.clone()),
+                .body(html),
         ),
         (None, None) => MultiPart::alternative().singlepart(
             SinglePart::builder()
@@ -389,30 +435,22 @@ fn build_message(comp: &EmailComposition, keep_bcc: bool) -> AppResult<Message> 
         ),
     };
 
-    // If attachments, wrap in multipart/mixed; otherwise just use body
-    let message = if comp.attachments.is_empty() {
-        builder
-            .multipart(body_part)
-            .map_err(|e| AppError::Internal(format!("failed to build message: {e}")))?
+    let body = if content.attachments.is_empty() {
+        body_part
     } else {
         let mut mixed = MultiPart::mixed().multipart(body_part);
-        for att in &comp.attachments {
-            let ct: ContentType = att
-                .content_type
-                .parse()
-                .unwrap_or(ContentType::parse("application/octet-stream").unwrap());
-            mixed = mixed.singlepart(
-                lettre::message::Attachment::new(att.filename.clone())
-                    .body(att.content.clone(), ct),
-            );
+        for attachment in content.attachments {
+            mixed = mixed.singlepart(attachment);
         }
-        builder.multipart(mixed).map_err(|e| {
-            AppError::Internal(format!("failed to build message with attachments: {e}"))
-        })?
+        mixed
     };
-
-    Ok(message)
+    builder
+        .multipart(body)
+        .map_err(|e| AppError::Internal(format!("failed to build message: {e}")))
 }
+
+mod outbound;
+pub(crate) use outbound::{Outbound, prepare_outbound};
 
 /// Build the async SMTP transport with appropriate auth and security.
 ///
@@ -735,7 +773,11 @@ mod tests {
             references: None,
             attachments: vec![],
         };
-        assert!(build_message(&comp, false).is_err());
+        for keep_bcc in [false, true] {
+            let error = build_message(&comp, keep_bcc).unwrap_err();
+            assert!(matches!(error, AppError::InvalidInput(_)));
+            assert!(!error.to_string().contains(&comp.from));
+        }
     }
 
     /// Helper to generate a real RFC822 blob at /tmp/mail-mcp-sample.eml so

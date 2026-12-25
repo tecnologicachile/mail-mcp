@@ -11,6 +11,8 @@ use mailparse::{DispositionType, MailHeader, ParsedMail};
 use crate::errors::{AppError, AppResult};
 use crate::models::AttachmentInfo;
 
+pub(crate) mod source;
+
 /// Parsed message representation
 ///
 /// Contains extracted headers, body content, and attachment metadata.
@@ -36,6 +38,8 @@ pub struct ParsedMessage {
     /// Attachment metadata
     pub attachments: Vec<AttachmentInfo>,
 }
+
+pub(crate) mod addresses;
 
 /// Parse RFC822 message into structured representation
 ///
@@ -98,6 +102,8 @@ pub fn parse_message(
         attachments,
     })
 }
+
+pub(crate) mod reply;
 
 /// Walk MIME part tree recursively
 ///
