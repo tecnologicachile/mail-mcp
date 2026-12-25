@@ -250,9 +250,11 @@ pub struct SearchAllMailboxesInput {
     pub start_date: Option<String>,
     /// Filter to messages before this date (YYYY-MM-DD)
     pub end_date: Option<String>,
-    /// Only search these mailboxes and their sub-mailboxes (exact names)
+    /// Search these subtrees (all if omitted or empty). Literal subtrees take
+    /// priority over aliases. Exclusions win. Unmatched entries produce issues.
     pub include_mailboxes: Option<Vec<String>>,
-    /// Skip these mailboxes and their sub-mailboxes (exact names, e.g. `Junk`)
+    /// Skip these subtrees even when included. Literal subtrees take priority
+    /// over aliases. Unmatched exclusions produce issues and may leave unwanted mailboxes in scope.
     pub exclude_mailboxes: Option<Vec<String>>,
     /// Maximum messages to return, newest first across all mailboxes (1..200, default 50)
     #[serde(default = "default_search_all_limit")]

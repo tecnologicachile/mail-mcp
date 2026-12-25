@@ -1662,21 +1662,24 @@ impl MailImapServer {
             imap::connect_authenticated(&self.config, account, self.token_manager.as_deref())
                 .await?;
         let listed = imap::list_all_mailboxes(&self.config, &mut session).await?;
-        let in_scope: Vec<String> = listed
-            .iter()
-            .filter(|item| {
-                !item
-                    .attributes()
-                    .iter()
-                    .any(|a| matches!(a, async_imap::types::NameAttribute::NoSelect))
-            })
-            .filter(|item| mailbox_in_scope(item.name(), item.delimiter(), &include, &exclude))
-            .map(|item| item.name().to_owned())
-            .collect();
+        let scope = {
+            let rows: Vec<_> = listed
+                .iter()
+                .map(|item| ScopeRow {
+                    name: item.name(),
+                    delimiter: item.delimiter(),
+                    selectable: !item
+                        .attributes()
+                        .iter()
+                        .any(|a| matches!(a, async_imap::types::NameAttribute::NoSelect)),
+                })
+                .collect();
+            search_scope(&rows, &include, &exclude)
+        };
         drop(listed);
-        let mailboxes_in_scope = in_scope.len();
+        let mailboxes_in_scope = scope.targets.len();
 
-        let mut shares = partition_round_robin(in_scope, self.config.search_concurrency);
+        let mut shares = partition_round_robin(scope.targets, self.config.search_concurrency);
         let first_share = if shares.is_empty() {
             Vec::new()
         } else {
@@ -1690,38 +1693,21 @@ impl MailImapServer {
         }
         let outcomes = futures::future::join_all(scans).await;
 
-        let mut merged = MailboxScanOutcome::default();
-        for outcome in outcomes {
-            merged.messages.extend(outcome.messages);
-            merged.issues.extend(outcome.issues);
-            merged.searched += outcome.searched;
-            merged.failed.extend(outcome.failed);
-            merged.total += outcome.total;
-        }
-        sort_newest_first(&mut merged.messages);
-        merged.messages.truncate(input.limit);
-        merged.failed.sort();
-
-        let status = status_from_counts(merged.issues.is_empty(), merged.searched > 0);
+        let data = finish_search(
+            input.account_id,
+            input.limit,
+            mailboxes_in_scope,
+            scope.issues,
+            outcomes,
+        );
         log_runtime_issues(
             "imap_search_all_mailboxes",
-            status,
-            &input.account_id,
+            &data.status,
+            &data.account_id,
             None,
-            &merged.issues,
+            &data.issues,
         );
-        Ok(SearchAllMailboxesData {
-            status: status.to_owned(),
-            issues: merged.issues,
-            account_id: input.account_id,
-            mailboxes_in_scope,
-            mailboxes_searched: merged.searched,
-            mailboxes_failed: merged.failed,
-            total: merged.total,
-            returned: merged.messages.len(),
-            truncated: merged.total > merged.messages.len(),
-            messages: merged.messages,
-        })
+        Ok(data)
     }
 
     /// Search `mailboxes` one after another on a single connection (a fresh
@@ -4748,6 +4734,103 @@ fn build_search_query(input: &SearchMessagesInput) -> AppResult<String> {
     }
 }
 
+fn finish_search(
+    account_id: String,
+    limit: usize,
+    in_scope: usize,
+    issues: Vec<ToolIssue>,
+    outcomes: Vec<MailboxScanOutcome>,
+) -> SearchAllMailboxesData {
+    let mut merged = MailboxScanOutcome {
+        issues,
+        ..Default::default()
+    };
+    for outcome in outcomes {
+        merged.messages.extend(outcome.messages);
+        merged.issues.extend(outcome.issues);
+        merged.searched += outcome.searched;
+        merged.failed.extend(outcome.failed);
+        merged.total += outcome.total;
+    }
+    sort_newest_first(&mut merged.messages);
+    merged.messages.truncate(limit);
+    merged.failed.sort();
+
+    let status = status_from_counts(merged.issues.is_empty(), merged.searched > 0);
+    SearchAllMailboxesData {
+        status: status.to_owned(),
+        issues: merged.issues,
+        account_id,
+        mailboxes_in_scope: in_scope,
+        mailboxes_searched: merged.searched,
+        mailboxes_failed: merged.failed,
+        total: merged.total,
+        returned: merged.messages.len(),
+        truncated: merged.total > merged.messages.len(),
+        messages: merged.messages,
+    }
+}
+
+struct ScopeRow<'a> {
+    name: &'a str,
+    delimiter: Option<&'a str>,
+    selectable: bool,
+}
+
+struct SearchScope {
+    targets: Vec<String>,
+    issues: Vec<ToolIssue>,
+}
+
+fn search_scope(rows: &[ScopeRow<'_>], include: &[String], exclude: &[String]) -> SearchScope {
+    // Keep nonselectable parents in LIST order for literal and role resolution.
+    let names: Vec<_> = rows.iter().map(|row| row.name).collect();
+    let matches = |root: &str| {
+        rows.iter()
+            .any(|row| row.selectable && covers_mailbox(row.name, row.delimiter, root))
+    };
+    let mut issues = Vec::new();
+    let mut resolve = |field: &str, entries: &[String]| {
+        entries
+            .iter()
+            .enumerate()
+            .map(|(index, entry)| {
+                // An implicit literal parent such as Sent in Sent/Old takes priority.
+                if matches(entry) {
+                    return entry.clone();
+                }
+                let root = imap::resolve_mailbox_among(entry, &names);
+                if !matches(&root) {
+                    issues.push(ToolIssue::from_error(
+                        &format!("{field}[{index}]"),
+                        &AppError::NotFound("No selectable mailbox or descendant matched".into()),
+                    ));
+                }
+                // Dropping misses could turn a restricted include into an unrestricted search.
+                root
+            })
+            .collect::<Vec<_>>()
+    };
+    let include = resolve("include_mailboxes", include);
+    let exclude = resolve("exclude_mailboxes", exclude);
+    let targets = rows
+        .iter()
+        .filter(|row| {
+            row.selectable && mailbox_in_scope(row.name, row.delimiter, &include, &exclude)
+        })
+        .map(|row| row.name.to_owned())
+        .collect();
+    SearchScope { targets, issues }
+}
+
+fn covers_mailbox(name: &str, delimiter: Option<&str>, root: &str) -> bool {
+    name == root
+        || delimiter.is_some_and(|d| {
+            name.strip_prefix(root)
+                .is_some_and(|rest| rest.starts_with(d))
+        })
+}
+
 /// Is `name` covered by the include/exclude lists? An entry covers the
 /// mailbox with that exact name and everything below it. An empty include
 /// list means every mailbox; exclude wins over include.
@@ -4757,15 +4840,12 @@ fn mailbox_in_scope(
     include: &[String],
     exclude: &[String],
 ) -> bool {
-    let covers = |entry: &String| {
-        name == entry
-            || delimiter.is_some_and(|d| {
-                name.strip_prefix(entry.as_str())
-                    .is_some_and(|rest| rest.starts_with(d))
-            })
-    };
+    let covers = |entry: &String| covers_mailbox(name, delimiter, entry);
     (include.is_empty() || include.iter().any(covers)) && !exclude.iter().any(covers)
 }
+
+#[cfg(test)]
+mod search_scope_tests;
 
 /// Deal `items` into at most `workers` non-empty groups, round robin, so
 /// each connection gets a similar mix of big and small mailboxes.
