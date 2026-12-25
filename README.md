@@ -742,7 +742,7 @@ Microsoft blocks SMTP on personal accounts. Use Graph API instead:
 
 Get your token in 1 minute with device code flow. See [Account Setup Guide](docs/account-setup.md).
 
-## 37 MCP Tools
+## MCP Tools
 
 ### Read (10 tools)
 
@@ -793,16 +793,16 @@ Get your token in 1 minute with device code flow. See [Account Setup Guide](docs
 | `ews_get_message` | Get full email content via EWS |
 | `ews_send_message` | Send email via EWS |
 
-### Drafts (5 tools)
+### Drafts (6 tools)
 
-The agent prepares the email, a person reviews it in their mail client (or
-asks the agent to send it). One set of tools for every account: drafts go to
-the IMAP Drafts folder, or through EWS or Microsoft Graph when the account is
-configured for them (`list_all_accounts` shows `drafts_with`).
+The agent prepares the email for a person to review in their mail client.
+Check `drafts_with` in `list_all_accounts` to see whether drafts use the
+IMAP Drafts folder, EWS or Microsoft Graph.
 
 | Tool | What it does |
 |------|-------------|
 | `draft_create` | Save a new draft (CC/BCC, HTML, attachments, threading) |
+| `draft_reply` | Save an IMAP reply or reply-all draft with recipients and threading derived from the original |
 | `draft_update` | Replace a draft's content; returns a new `draft_id` |
 | `draft_send` | Send a draft and remove it from Drafts |
 | `draft_delete` | Delete a draft (only drafts; needs `confirm: true`) |
@@ -810,10 +810,19 @@ configured for them (`list_all_accounts` shows `drafts_with`).
 
 Enable with `MAIL_DRAFTS_ENABLED=true`. It is independent of
 `MAIL_IMAP_WRITE_ENABLED`: with only drafts enabled, the agent can write
-drafts but cannot move, flag or delete other mail, and every draft tool
-refuses ids that are not drafts. `draft_send` additionally needs
+drafts but cannot move, flag or delete other mail. Operations on existing
+drafts check that the target is a draft. `draft_send` additionally needs
 `MAIL_SMTP_WRITE_ENABLED=true`. Graph accounts need the `Mail.ReadWrite`
 scope.
+
+For accounts with `drafts_with: imap`, call `draft_reply` with an IMAP
+`message_id` and `body_text` or `body_html`. No SMTP configuration is needed.
+Set `reply_all`, `quote_original` or `include_original_attachments` individually
+to opt in. Saving never sends mail. Check `partial` warnings before review,
+especially if a missing Message-ID may put the draft outside the conversation.
+After an uncertain write, check Drafts before retrying. See the
+[draft contract](docs/tool-contract.md#11-draft-tools-draft_create-draft_reply-draft_update-draft_send-draft_delete-draft_list)
+for limits, identifiers and Cc-only edits.
 
 ### Attachments
 

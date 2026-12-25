@@ -43,6 +43,10 @@ use crate::models::{
 };
 use crate::smtp;
 
+mod parts;
+mod reply;
+pub(crate) use reply::PRESENT as DRAFT_REPLY_PRESENT;
+
 /// Default number of drafts `draft_list` returns
 const DEFAULT_DRAFT_LIST_LIMIT: usize = 20;
 /// Maximum number of drafts `draft_list` returns
@@ -51,6 +55,8 @@ const MAX_DRAFT_LIST_LIMIT: usize = 50;
 const MAX_DRAFT_ID_CHARS: usize = 1024;
 /// Flags set on drafts appended over IMAP
 const IMAP_DRAFT_FLAGS: &str = "\\Draft \\Seen";
+
+mod edit;
 
 /// Where an account's drafts live
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -218,16 +224,13 @@ impl MailImapServer {
         require_drafts_enabled(&self.config)?;
         validate_account_id(&input.account_id)?;
         validate_draft_id(&input.draft_id)?;
-        let account_id = input.account_id.clone();
-        let old_draft_id = input.draft_id.clone();
-        let content = DraftContent::from(input);
-        validate_draft_content(&content)?;
-        let backend = self.draft_backend(&account_id)?;
-        let attachments = self.resolve_draft_attachments(&content.attachments)?;
-
-        // Refuse before writing anything if the target is not a draft.
-        self.ensure_is_draft(backend, &account_id, &old_draft_id)
-            .await?;
+        let edit::PreparedEdit {
+            backend,
+            account_id,
+            old_draft_id,
+            content,
+            attachments,
+        } = self.prepare_edit(input).await?;
 
         // Create first, delete second: a failure in between leaves two
         // drafts, never zero.
@@ -758,41 +761,57 @@ impl MailImapServer {
         content: &DraftContent,
         attachments: &[ResolvedAttachment],
     ) -> AppResult<CreatedDraft> {
-        let composition = smtp::EmailComposition {
-            from: self.imap_draft_from(account_id)?,
-            to: content.to.clone(),
-            cc: content.cc.clone(),
-            bcc: content.bcc.clone(),
-            subject: content.subject.clone(),
-            body_text: content.body_text.clone(),
-            body_html: content.body_html.clone(),
-            reply_to: content.reply_to.clone(),
-            in_reply_to: content.in_reply_to.clone(),
-            references: content.references.clone(),
-            attachments: attachments
-                .iter()
-                .map(|a| smtp::EmailAttachment {
-                    filename: a.filename.clone(),
-                    content_type: a.content_type.clone(),
-                    content: a.content.clone(),
-                })
-                .collect(),
-        };
-        let rendered = smtp::render_draft(&composition)?;
+        let rendered = self.render_for_append(account_id, content, attachments)?;
+        self.append_rendered(
+            account_id,
+            rendered,
+            #[cfg(mail_draft_reply)]
+            false,
+        )
+        .await
+    }
 
+    async fn append_rendered(
+        &self,
+        account_id: &str,
+        rendered: smtp::SentMessage,
+        #[cfg(mail_draft_reply)] reply: bool,
+    ) -> AppResult<CreatedDraft> {
         let account = self.config.get_account(account_id)?;
+        let diagnostic = |error, stage| {
+            if reply {
+                reply::redact(error, stage)
+            } else {
+                error
+            }
+        };
         let mut session =
             imap::connect_authenticated(&self.config, account, self.token_manager.as_deref())
-                .await?;
-        let folder = self.imap_drafts_folder_or_create(&mut session).await?;
-        imap::append(
+                .await
+                .map_err(|e| diagnostic(e, "IMAP Drafts connection"))?;
+        let folder = self
+            .imap_drafts_folder_or_create(&mut session)
+            .await
+            .map_err(|e| diagnostic(e, "IMAP Drafts discovery or creation"))?;
+        imap::append_classified(
             &self.config,
             &mut session,
             &folder,
             Some(IMAP_DRAFT_FLAGS),
             &rendered.rfc822,
         )
-        .await?;
+        .await
+        .map_err(|failure| {
+            if !reply {
+                failure.error
+            } else if failure.uncertain {
+                AppError::Internal(
+                    "APPEND outcome is uncertain. Check Drafts before retrying.".into(),
+                )
+            } else {
+                AppError::Internal("IMAP APPEND failed. The draft was not saved.".into())
+            }
+        })?;
 
         // APPEND does not return the new UID without UIDPLUS; find the
         // draft again by its Message-ID.
@@ -817,14 +836,19 @@ impl MailImapServer {
             Ok(None) => {
                 issues.push(ToolIssue::from_error(
                     "locate_draft",
-                    &AppError::NotFound(format!(
-                        "draft saved but not found by Message-ID {}; list drafts to get its id",
-                        rendered.message_id
-                    )),
+                    &AppError::NotFound(if reply {
+                        "Drafts lookup returned no matching Message-ID".into()
+                    } else {
+                        format!(
+                            "draft saved but not found by Message-ID {}; list drafts to get its id",
+                            rendered.message_id
+                        )
+                    }),
                 ));
                 None
             }
             Err(error) => {
+                let error = diagnostic(error, "IMAP Drafts lookup by Message-ID");
                 issues.push(ToolIssue::from_error("locate_draft", &error));
                 None
             }
@@ -1010,6 +1034,38 @@ fn validate_draft_content(content: &DraftContent) -> AppResult<()> {
     if !content.bcc.is_empty() {
         validate_email_recipients(&content.bcc, "bcc")?;
     }
+    validate_draft_fields(content)
+}
+
+fn validate_reply_content(content: &DraftContent) -> AppResult<()> {
+    validate_reply_recipients(content)?;
+    validate_draft_fields(content)
+}
+
+fn validate_reply_recipients(content: &DraftContent) -> AppResult<()> {
+    use lettre::message::Mailbox;
+
+    if content.to.is_empty() && content.cc.is_empty() {
+        return Err(AppError::invalid("Reply requires a To or Cc recipient"));
+    }
+    if !content.bcc.is_empty() {
+        return Err(AppError::invalid("Reply drafts cannot include Bcc"));
+    }
+    for (field, recipients) in [("to", &content.to), ("cc", &content.cc)] {
+        if recipients.len() > 50
+            || recipients
+                .iter()
+                .any(|addr| addr.chars().any(char::is_control) || addr.parse::<Mailbox>().is_err())
+        {
+            return Err(AppError::invalid(format!(
+                "{field} must contain at most 50 valid mailboxes"
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn validate_draft_fields(content: &DraftContent) -> AppResult<()> {
     if let Some(reply_to) = content.reply_to.as_deref() {
         validate_email_recipients(&[reply_to.to_owned()], "reply_to")?;
     }
@@ -1026,6 +1082,24 @@ fn validate_draft_content(content: &DraftContent) -> AppResult<()> {
     }
     if let Some(html) = content.body_html.as_deref() {
         validate_email_no_wrapper_leak("body_html", html)?;
+    }
+    Ok(())
+}
+
+fn allow_cc_edit(
+    stored: &crate::mime::addresses::Headers<'_>,
+    replacement: &DraftContent,
+) -> AppResult<()> {
+    validate_reply_recipients(replacement)?;
+    // Even an empty or malformed To or Bcc disqualifies the original draft.
+    if !replacement.to.is_empty()
+        || stored.mailboxes("To")?.is_some()
+        || stored.mailboxes("Bcc")?.is_some()
+        || stored.mailboxes("Cc")?.is_none_or(|list| list.is_empty())
+    {
+        return Err(AppError::invalid(
+            "Empty To requires an existing Cc-only IMAP draft",
+        ));
     }
     Ok(())
 }
@@ -1581,6 +1655,17 @@ mod tests {
             .filter(|d| d["subject"].as_str() == Some(subject))
             .cloned()
             .collect()
+    }
+
+    mod reply_cases;
+    mod reply_greenmail;
+    mod reply_parts;
+    mod reply_wire;
+
+    #[tokio::test]
+    #[ignore = "requires GreenMail"]
+    async fn greenmail_reply_tool_cycle() {
+        reply_greenmail::exercise_reply_cycle().await;
     }
 
     /// Full IMAP+SMTP draft cycle against GreenMail: create, update, guard
