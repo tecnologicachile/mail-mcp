@@ -190,13 +190,16 @@ Purpose: run one search in every selectable mailbox of an account and return the
 Input:
 - `account_id` (optional)
 - search criteria, same fields and validation as `imap_search_messages` (`query`, `from`, `to`, `subject`, `thread_message_id`, `unread_only`, `last_days`, `start_date`, `end_date`); at least one is required
-- `include_mailboxes?` (string[]): only these mailboxes and their sub-mailboxes (exact names)
-- `exclude_mailboxes?` (string[]): skip these mailboxes and their sub-mailboxes; wins over `include_mailboxes`
+- `include_mailboxes?` (string[]): search the union of these subtrees (all selectable mailboxes if omitted or empty)
+- `exclude_mailboxes?` (string[]): skip these subtrees (none if omitted or empty), overriding `include_mailboxes`
 - `limit` (optional, 1..200, default 50)
 - `include_snippet?`, `snippet_max_chars?` as in `imap_search_messages`
 
 Behaviour:
-- Mailboxes marked `\Noselect` are skipped.
+- Both filters use one complete LIST, independent of the listing cap. Each whole entry prefers a literal name or subtree, then the first ASCII case-insensitive name, then the first matching role in server order (e.g. `Sent` → `Sent Messages`, `Trash` → `Deleted Messages`). Individual path segments are never expanded.
+- A subtree includes the exact name and descendants separated by the candidate's hierarchy delimiter. With no delimiter only equality matches. A literal subtree wins even if its parent is absent from LIST (e.g. `Sent/Old` wins over redirecting `Sent` to `Sent Messages`). A listed `\Noselect` parent participates in resolution but only selectable descendants are searched.
+- Each entry covering no selectable mailbox before combining filters adds a non-retryable `not_found` issue. Stages use zero-based indexes in input order, first `include_mailboxes[0]` etc., then `exclude_mailboxes[0]` etc., before scan issues. Search continues. An entirely unmatched include list selects nothing. An unmatched exclusion may leave unwanted folders in scope, so check issues before relying on exclusions.
+- Empty scopes run no EXAMINE or UID SEARCH. Without issues the status is `ok`, including when exclusions cancel all inclusions. With issues it is `partial` if any mailbox was searched successfully, otherwise `failed`.
 - The work is spread over `MAIL_IMAP_SEARCH_CONCURRENCY` connections; each runs EXAMINE + UID SEARCH per mailbox. A mailbox that fails is reported in `mailboxes_failed` and `issues` and does not abort the search.
 - No cursor: each mailbox contributes at most `limit` newest matches, and the merged list is sorted by Date header (newest first) and cut to `limit`.
 
@@ -205,8 +208,8 @@ Output `data`:
 - `issues`: array of diagnostic issues
 - `account_id`
 - `mailboxes_in_scope`: selectable mailboxes after include/exclude
-- `mailboxes_searched`: mailboxes searched successfully
-- `mailboxes_failed`: string[]
+- `mailboxes_searched`: successful UID searches, including zero hits and searches with later summary errors
+- `mailboxes_failed`: names of actual scan targets that failed, excluding unmatched filters
 - `total`: matches across all searched mailboxes
 - `returned`, `truncated` (`true` when `total` exceeds `returned`)
 - `messages`: array of message summaries (same shape as `imap_search_messages`; `mailbox` names the folder, `message_id` works with `imap_get_message`)

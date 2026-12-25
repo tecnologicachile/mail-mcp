@@ -552,6 +552,20 @@ fn imap_session(stream: Box<dyn Stream>, auth_reply: &'static str) -> Vec<String
                 lines.push(format!("LOGIN {rest}"));
                 format!("{tag} {auth_reply}\r\n")
             }
+            "LIST" => {
+                lines.push(format!("{command} {rest}"));
+                format!(
+                    "* LIST () \"/\" \"INBOX\"\r\n* LIST () \"/\" \"Deleted Messages\"\r\n* LIST () \"/\" \"Sent Messages\"\r\n{tag} OK done\r\n"
+                )
+            }
+            "EXAMINE" => {
+                lines.push(format!("{command} {rest}"));
+                format!("* 0 EXISTS\r\n* OK [UIDVALIDITY 1] valid\r\n{tag} OK done\r\n")
+            }
+            "UID" if rest.starts_with("SEARCH ") => {
+                lines.push(format!("{command} {rest}"));
+                format!("* SEARCH\r\n{tag} OK done\r\n")
+            }
             "CAPABILITY" => format!("* CAPABILITY IMAP4rev1 AUTH=XOAUTH2\r\n{tag} OK done\r\n"),
             "LOGOUT" => format!("* BYE\r\n{tag} OK done\r\n"),
             _ => format!("{tag} OK done\r\n"),
@@ -589,6 +603,81 @@ fn embedded_env(port: &str) -> Vec<(&'static str, String)> {
         ("MAIL_IMAP_WORK_USER", "user@outlook.com".to_owned()),
         ("RUST_LOG", "trace".to_owned()),
     ]
+}
+
+fn run_cross_scope_search(include: &[&str], exclude: &[&str]) -> (Value, Vec<String>) {
+    let (port, seen) = fake_imap("OK done");
+    let dirs = Dirs::without_config();
+    let mut env = embedded_env(&port.to_string());
+    env.extend([
+        ("MAIL_IMAP_WORK_PASS", "synthetic".into()),
+        ("MAIL_IMAP_MAX_MAILBOXES", "1".into()),
+        ("MAIL_IMAP_SEARCH_CONCURRENCY", "1".into()),
+    ]);
+    let pairs: Vec<_> = env.iter().map(|(k, v)| (*k, v.as_str())).collect();
+    let mut session = Session::start(server(&dirs, &pairs));
+    session.initialize();
+    let response = session.request(
+        3,
+        "tools/call",
+        json!({
+            "name": "imap_search_all_mailboxes", "arguments": {
+                "account_id": "work", "query": "sample",
+                "include_mailboxes": include,
+                "exclude_mailboxes": exclude
+            }
+        }),
+    );
+    let result = &response["result"];
+    let envelope = result.get("structuredContent").cloned().unwrap_or_else(|| {
+        serde_json::from_str(result["content"][0]["text"].as_str().unwrap()).unwrap()
+    });
+    let _ = session.finish();
+    let lines = seen.recv_timeout(TIMEOUT).unwrap();
+    (envelope, lines)
+}
+
+#[test]
+fn cross_scope_one_complete_list() {
+    let (envelope, lines) =
+        run_cross_scope_search(&["Sent", "Trash", "INBOX"], &["Trash", "INBOX"]);
+    let lists: Vec<_> = lines
+        .iter()
+        .filter_map(|l| l.strip_prefix("LIST "))
+        .collect();
+    let list_calls = lists.len();
+    assert_eq!(list_calls, 1);
+    assert!(matches!(lists[0], "\"\" \"*\"" | "\"\" *"));
+    let examined: Vec<_> = lines
+        .iter()
+        .filter_map(|l| l.strip_prefix("EXAMINE "))
+        .collect();
+    assert_eq!(examined, ["\"Sent Messages\""]);
+    let data = &envelope["data"];
+    assert_eq!(data["status"], "ok");
+    assert_eq!(data["mailboxes_in_scope"], 1);
+    assert_eq!(data["mailboxes_searched"], 1);
+}
+
+#[test]
+fn cross_scope_unmatched_filters_are_reported() {
+    let (envelope, lines) = run_cross_scope_search(&["Unknown"], &["Also Unknown"]);
+    let data = &envelope["data"];
+    let issues = data["issues"].as_array().unwrap();
+    let missing: Vec<_> = issues
+        .iter()
+        .filter(|issue| issue["code"] == "not_found" && issue["retryable"] == false)
+        .map(|issue| issue["stage"].as_str().unwrap())
+        .collect();
+    let unknown = "include_mailboxes[0]";
+    assert!(missing.contains(&unknown), "{envelope}");
+    assert_eq!(missing, [unknown, "exclude_mailboxes[0]"]);
+    assert_eq!(data["status"], "failed");
+    assert_eq!(data["mailboxes_in_scope"], 0);
+    assert_eq!(data["mailboxes_searched"], 0);
+    assert_eq!(data["mailboxes_failed"], json!([]));
+    assert!(!lines.iter().any(|line| line.starts_with("EXAMINE ")));
+    assert!(!lines.iter().any(|line| line.starts_with("UID SEARCH ")));
 }
 
 /// Run `imap_verify_account` for account `work`; returns the tool envelope,
