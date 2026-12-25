@@ -29,6 +29,8 @@ use crate::config::AuthMethod;
 use crate::errors::{AppError, AppResult};
 use crate::oauth2::TokenManager;
 
+pub(crate) mod forward;
+
 // ─── SMTP account config ────────────────────────────────────────────────────
 
 /// SMTP connection security mode
