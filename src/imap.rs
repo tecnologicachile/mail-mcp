@@ -8,12 +8,13 @@ use std::pin::Pin;
 use std::task::{Context, Poll};
 use std::time::Duration;
 
+use async_imap::imap_proto::{Response, Status};
 use async_imap::types::{Fetch, Flag};
 use async_imap::{Client, Session};
 use futures::TryStreamExt;
 use rustls_pki_types::ServerName;
 use secrecy::ExposeSecret;
-use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+use tokio::io::{AsyncRead, AsyncWrite, BufStream, ReadBuf};
 use tokio::net::TcpStream;
 use tokio::time::timeout;
 use tokio_rustls::TlsConnector;
@@ -22,12 +23,17 @@ use crate::config::{AccountConfig, AuthMethod, ServerConfig};
 use crate::errors::{AppError, AppResult};
 use crate::oauth2::{TokenManager, XOAuth2Authenticator};
 
+pub(crate) mod source;
+
 /// Wrapper enum that supports both TLS and plaintext IMAP streams.
 #[derive(Debug)]
 #[allow(clippy::large_enum_variant)] // TLS is the dominant variant; boxing it would add indirection on the hot path
 pub enum ImapStream {
     Tls(tokio_rustls::client::TlsStream<TcpStream>),
     Plain(TcpStream),
+    // Retain read-ahead behind the guard. Buffer async-imap's small writes
+    // until it flushes the complete command.
+    Guarded(Box<BufStream<ImapStream>>, Box<source::FetchGuard>),
 }
 
 impl AsyncRead for ImapStream {
@@ -39,6 +45,7 @@ impl AsyncRead for ImapStream {
         match self.get_mut() {
             ImapStream::Tls(s) => Pin::new(s).poll_read(cx, buf),
             ImapStream::Plain(s) => Pin::new(s).poll_read(cx, buf),
+            ImapStream::Guarded(s, guard) => guard.poll_read(s, cx, buf),
         }
     }
 }
@@ -52,6 +59,7 @@ impl AsyncWrite for ImapStream {
         match self.get_mut() {
             ImapStream::Tls(s) => Pin::new(s).poll_write(cx, buf),
             ImapStream::Plain(s) => Pin::new(s).poll_write(cx, buf),
+            ImapStream::Guarded(s, _) => Pin::new(s).poll_write(cx, buf),
         }
     }
 
@@ -59,6 +67,7 @@ impl AsyncWrite for ImapStream {
         match self.get_mut() {
             ImapStream::Tls(s) => Pin::new(s).poll_flush(cx),
             ImapStream::Plain(s) => Pin::new(s).poll_flush(cx),
+            ImapStream::Guarded(s, _) => Pin::new(s).poll_flush(cx),
         }
     }
 
@@ -66,6 +75,7 @@ impl AsyncWrite for ImapStream {
         match self.get_mut() {
             ImapStream::Tls(s) => Pin::new(s).poll_shutdown(cx),
             ImapStream::Plain(s) => Pin::new(s).poll_shutdown(cx),
+            ImapStream::Guarded(s, _) => Pin::new(s).poll_shutdown(cx),
         }
     }
 }
@@ -173,6 +183,15 @@ pub async fn connect_authenticated(
     account: &AccountConfig,
     token_manager: Option<&TokenManager>,
 ) -> AppResult<ImapSession> {
+    connect_inner(server, account, token_manager, false).await
+}
+
+async fn connect_inner(
+    server: &ServerConfig,
+    account: &AccountConfig,
+    token_manager: Option<&TokenManager>,
+    guarded: bool,
+) -> AppResult<ImapSession> {
     let connect_duration = Duration::from_millis(server.connect_timeout_ms);
     let greeting_duration = Duration::from_millis(server.greeting_timeout_ms);
 
@@ -184,7 +203,7 @@ pub async fn connect_authenticated(
     .map_err(|_| AppError::Timeout("tcp connect timeout".to_owned()))
     .and_then(|r| r.map_err(|e| AppError::Internal(format!("tcp connect failed: {e}"))))?;
 
-    let mut client = if account.secure {
+    let stream = if account.secure {
         let connector = TlsConnector::from(crate::tls::imap_client_config());
 
         let server_name = ServerName::try_from(account.host.clone())
@@ -196,10 +215,15 @@ pub async fn connect_authenticated(
                 r.map_err(|e| AppError::Internal(format!("TLS handshake failed: {e}")))
             })?;
 
-        Client::new(ImapStream::Tls(tls_stream))
+        ImapStream::Tls(tls_stream)
     } else {
-        Client::new(ImapStream::Plain(tcp))
+        ImapStream::Plain(tcp)
     };
+    let mut client = Client::new(if guarded {
+        ImapStream::Guarded(Box::new(BufStream::new(stream)), Box::default())
+    } else {
+        stream
+    });
     let greeting = timeout(greeting_duration, client.read_response())
         .await
         .map_err(|_| AppError::Timeout("IMAP greeting timeout".to_owned()))
@@ -209,6 +233,20 @@ pub async fn connect_authenticated(
         return Err(AppError::Internal(
             "IMAP server closed connection before greeting".to_owned(),
         ));
+    }
+
+    // A source session always authenticates below. Never send credentials
+    // after a refusal, a tagged response or an unexpected PREAUTH.
+    if guarded
+        && !matches!(
+            greeting.as_ref().map(|r| r.parsed()),
+            Some(Response::Data {
+                status: Status::Ok,
+                ..
+            })
+        )
+    {
+        return Err(AppError::Internal("invalid IMAP source greeting".into()));
     }
 
     let mut session = match account.auth_method {
@@ -280,6 +318,9 @@ async fn send_client_identification_if_supported(
     operation_timeout: Duration,
     session: &mut ImapSession,
 ) -> AppResult<()> {
+    if let ImapStream::Guarded(_, guard) = session.as_mut() {
+        guard.capabilities();
+    }
     let capabilities = timeout(operation_timeout, session.capabilities())
         .await
         .map_err(|_| AppError::Timeout("CAPABILITY timed out before IMAP ID".to_owned()))
@@ -291,7 +332,11 @@ async fn send_client_identification_if_supported(
             })
         })?;
 
-    if !capabilities.has_str("ID") {
+    let supports_id = capabilities.has_str("ID");
+    if let ImapStream::Guarded(_, guard) = session.as_mut() {
+        guard.negotiating_id(supports_id);
+    }
+    if !supports_id {
         return Ok(());
     }
 
@@ -309,6 +354,9 @@ async fn send_client_identification_if_supported(
     .and_then(|result| {
         result.map_err(|error| AppError::Internal(format!("IMAP ID failed: {error}")))
     })?;
+    if let ImapStream::Guarded(_, guard) = session.as_mut() {
+        guard.negotiating_id(false);
+    }
 
     Ok(())
 }
@@ -886,14 +934,45 @@ pub async fn append(
     flags: Option<&str>,
     content: &[u8],
 ) -> AppResult<()> {
+    append_classified(server, session, mailbox, flags, content)
+        .await
+        .map_err(|failure| failure.error)
+}
+
+/// Preserve the ordinary APPEND error but distinguish lost acknowledgements.
+pub(crate) struct AppendFailure {
+    pub error: AppError,
+    pub uncertain: bool,
+}
+
+pub(crate) async fn append_classified(
+    server: &ServerConfig,
+    session: &mut ImapSession,
+    mailbox: &str,
+    flags: Option<&str>,
+    content: &[u8],
+) -> Result<(), AppendFailure> {
+    use async_imap::error::Error;
+
     let flags = normalize_append_flags(flags);
     timeout(
         socket_timeout(server),
         session.append(mailbox, flags.as_deref(), None, content),
     )
     .await
-    .map_err(|_| AppError::Timeout("APPEND timed out".to_owned()))
-    .and_then(|r| r.map_err(|e| AppError::Internal(format!("APPEND failed: {e}"))))
+    .map_err(|_| AppendFailure {
+        error: AppError::Timeout("APPEND timed out".to_owned()),
+        uncertain: true,
+    })?
+    .map_err(|e| AppendFailure {
+        // async-imap returns Append when it lacks a continuation, before
+        // sending the literal. NO/BAD are explicit negative completions.
+        uncertain: !matches!(
+            e,
+            Error::Append | Error::Validate(_) | Error::No(_) | Error::Bad(_)
+        ),
+        error: AppError::Internal(format!("APPEND failed: {e}")),
+    })
 }
 
 /// Create a new mailbox/folder
@@ -1572,7 +1651,7 @@ mod tests {
 
     /// Minimal `ServerConfig` for plaintext fake-server tests that don't need
     /// a real (or GreenMail) IMAP backend — just timeouts.
-    fn minimal_test_config() -> ServerConfig {
+    pub(super) fn minimal_test_config() -> ServerConfig {
         ServerConfig {
             accounts: BTreeMap::new(),
             oauth2_accounts: std::collections::HashMap::new(),

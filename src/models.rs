@@ -777,6 +777,44 @@ pub struct DraftCreateInput {
     pub attachments: Vec<AttachmentInput>,
 }
 
+/// Input: save an IMAP reply draft without sending mail
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct DraftReplyInput {
+    /// Account identifier (defaults to "default"); must match the source locator.
+    #[serde(default = "default_account_id")]
+    pub account_id: String,
+    /// Stable IMAP message ID of the original.
+    pub message_id: String,
+    /// Plain-text reply, kept separate from body_html and supplied without tool-call wrappers.
+    /// At least one body field must be nonblank.
+    pub body_text: Option<String>,
+    /// HTML reply, kept separate from body_text and supplied without tool-call wrappers.
+    /// At least one body field must be nonblank.
+    pub body_html: Option<String>,
+    /// Include original To/Cc recipients and exclude the account's own addresses.
+    #[serde(default)]
+    pub reply_all: bool,
+    /// Quote the original plain-text body when available.
+    #[serde(default)]
+    pub quote_original: bool,
+    /// Copy ordinary original file attachments.
+    #[serde(default)]
+    pub include_original_attachments: bool,
+    /// New file attachments, subject to the combined reply attachment limits.
+    #[serde(default)]
+    pub attachments: Vec<AttachmentInput>,
+    #[cfg_attr(
+        not(mail_identity),
+        doc = "Omit or pass null to use the account sender. Explicit sender values are unsupported and rejected."
+    )]
+    #[cfg_attr(
+        mail_identity,
+        doc = "Select an authorized bare address from the configured sender list. Omit or pass null to infer the unique match in the original To and Cc. Without a list, omit or pass null to use the account sender."
+    )]
+    pub from_email: Option<String>,
+}
+
 /// Input: replace the content of an existing draft
 ///
 /// Full replacement: the draft is rebuilt from these fields, and attachments
@@ -789,7 +827,9 @@ pub struct DraftUpdateInput {
     pub account_id: String,
     /// `draft_id` returned by `draft_create`, `draft_update` or `draft_list`
     pub draft_id: String,
-    /// Recipient email addresses (1..50)
+    /// Recipient email addresses (1..50). Use `[]` only for an existing IMAP
+    /// draft with one valid nonempty Cc header and no To or Bcc headers.
+    /// In that case supply 1..50 Cc recipients and no Bcc recipients.
     pub to: Vec<String>,
     /// CC recipients (optional, max 50)
     #[serde(default)]

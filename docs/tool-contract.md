@@ -369,11 +369,11 @@ Output `data`:
 - `steps_attempted`: integer
 - `steps_succeeded`: integer
 
-### 11) Draft tools: `draft_create`, `draft_update`, `draft_send`, `draft_delete`, `draft_list`
+### 11) Draft tools: `draft_create`, `draft_reply`, `draft_update`, `draft_send`, `draft_delete`, `draft_list`
 
 Purpose: let an agent prepare email for a person to review, on any account type.
 
-Gate: all five require `MAIL_DRAFTS_ENABLED=true`, independent of `MAIL_IMAP_WRITE_ENABLED`. `draft_send` also requires `MAIL_SMTP_WRITE_ENABLED=true`.
+Gate: all six require `MAIL_DRAFTS_ENABLED=true`, independent of `MAIL_IMAP_WRITE_ENABLED`. `draft_send` also requires `MAIL_SMTP_WRITE_ENABLED=true`.
 
 Backend (per account, reported as `drafts_with` by `list_all_accounts` and as `backend` in every response):
 - `ews` when the account has an EWS config (`MAIL_EWS_<ID>_*`)
@@ -398,7 +398,97 @@ Guard: every operation on an existing `draft_id` checks that it is a draft befor
 
 Output `data`: `status` (`ok|partial`), `issues`, `account_id`, `backend`, `draft_id` (null with `partial` when an IMAP draft was saved but could not be found again), `message_id` (RFC 5322 Message-ID; IMAP only).
 
+**`draft_reply`** persists one reply for review. It requires `drafts_with: imap`,
+even on accounts with several protocols. No SMTP configuration or send permission
+is required. It leaves the source flags unchanged and writes nothing to Sent.
+Saving does not authorize a later send. Show the complete draft and obtain
+separate confirmation before `draft_send`.
+
+For example, a reply-all request can use this fictional source.
+
+```json
+{
+  "account_id": "default",
+  "message_id": "imap:default:INBOX:12:34",
+  "body_text": "Tuesday works for me.",
+  "reply_all": true
+}
+```
+
+- `account_id` defaults to `default` and must match the required source
+  `message_id` (IMAP locator including mailbox, UIDVALIDITY and UID). A stale
+  snapshot returns `conflict`. Keep `body_text` and `body_html` separate.
+  Supply at least one nonblank body. Unknown fields, including recipient,
+  subject, threading and send overrides, are rejected.
+- Check the `from_email` description in `tools/list`. With a configured
+  sender list and identity support, supply an authorized bare address or
+  omit it to infer the unique listed address visible in the original To and
+  Cc. If none or several match, select a sender explicitly. Otherwise, omit
+  `from_email` or pass null. Explicit values without identity support or a
+  configured list are rejected, including empty and whitespace-only strings.
+  The default is the configured SMTP sender, or the IMAP login when SMTP is
+  absent. The login must then be a bare email address. Only the default
+  sender counts as self unless a list is active. With a list, self also
+  includes all listed addresses and valid IMAP and SMTP login addresses.
+- `reply_all` defaults to false. Reply to Reply-To, using From only when
+  Reply-To is absent. An ordinary reply may address self. Reply-all adds the
+  original To and Cc and removes self. Repeated or invalid address fields
+  used for resolution fail the request. Deduplicate full addresses ignoring
+  ASCII case, keeping To before Cc. Never inherit Bcc. Allow up to 50 each
+  in To and Cc after filtering, with at least one recipient overall. If only
+  Cc survives, omit To.
+- Keep an existing `Re:` prefix or add it (998 bytes maximum after prefixing).
+  A blank subject becomes `Re:`. Use the original RFC Message-ID for
+  In-Reply-To and append it once to valid inherited References, falling back
+  to a single valid inherited In-Reply-To when References is absent.
+- By default read the complete top-level headers (up to 40 MiB independently of body
+  size). `quote_original` and `include_original_attachments` independently
+  default to false. Either option reads up to 40 MiB of raw message and
+  allows 256 MIME nodes and 20 levels including the root. Quote up to 20,000
+  Unicode characters of plain text in the supplied alternatives, escaping
+  the quote for HTML. Original HTML is never embedded. The full message
+  must have the same headers as the first read, including unrelated fields.
+  A mismatch returns `conflict`. A missing UID, protocol error or connection
+  failure aborts the request. An oversized message permits a quote warning
+  only if copying files was not requested.
+- `attachments` defaults to `[]`. Each new file uses exactly one of
+  `file_path` (subject to `MAIL_ATTACHMENT_UPLOAD_DIR`) or `content_base64`.
+  New files come first, followed by ordinary original files in MIME order.
+  Inline resources, including related images marked only with
+  `Content-Location`, are excluded.
+  New and copied files share a limit of 50 files and 25 MiB decoded. If the
+  requested file set cannot be copied completely, no draft is written.
+
+The response uses `draft_create` data plus `source_message_id` (original IMAP
+locator). Use `draft_id` (new Drafts locator) to read or edit the draft.
+Output `message_id` is its fresh RFC Message-ID. A saved draft returns `ok`
+when located without issues. Otherwise `partial` carries non-retryable issues
+that can occur together.
+
+- `threading` / `missing_or_invalid_message_id` means the original has no
+  usable Message-ID. The draft may appear outside the original conversation.
+  In-Reply-To is omitted and valid inherited ancestry is kept.
+- `quote_original` / `quote_unavailable` or `quote_truncated` means the quote
+  was omitted (for example, an HTML-only original) or shortened. When the
+  requested files can all be copied, they remain in the saved draft even
+  if a safe quote is unavailable.
+- `locate_draft` means APPEND succeeded but lookup failed. Only then is
+  `draft_id` null. Use `draft_list` to find the saved item by subject and
+  inspect it with `imap_get_message`. Do not repeat a successful write.
+  An uncertain APPEND returns an MCP error. Check Drafts the same way
+  before deciding whether to retry.
+
 `draft_update` input: `account_id`, `draft_id`, and the same fields as `draft_create`. Full replacement: attachments not listed again are dropped. The new version is created first and the old one deleted second, so a failure in between leaves two drafts, never none (`status: partial`, `previous_draft_removed: false`). Removed versions are expunged on IMAP and hard-deleted on EWS; Graph moves them to Deleted Items.
+
+You can update the `draft_id` returned by `draft_reply`.
+Resupply `in_reply_to`, `references` and all attachments to keep them.
+For an existing IMAP draft with exactly one valid nonempty Cc header and
+no To or Bcc header (even an empty header disqualifies it), a replacement
+may specify `"to": []` with 1..50 Cc recipients and no Bcc recipients.
+This preserves Cc-only replies across edits. `draft_create` still requires To.
+If `tools/list` allows a sender repair through `draft_update.from_email`,
+the replacement still requires a valid old draft and the same Cc-only checks.
+A rejected or unconfirmed replacement write leaves the old draft in place.
 
 Output `data`: `status`, `issues`, `account_id`, `backend`, `draft_id` (new), `previous_draft_id`, `previous_draft_removed`, `message_id`.
 
