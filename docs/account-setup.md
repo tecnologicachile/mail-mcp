@@ -153,6 +153,8 @@ Each account uses a segment name (e.g., `DEFAULT`, `WORK`, `PERSONAL`):
 | `MAIL_SMTP_<SEG>_USER` | No | — | SMTP username (usually same as IMAP) |
 | `MAIL_SMTP_<SEG>_PASS` | No | — | SMTP password (*optional with OAuth2) |
 | `MAIL_SMTP_<SEG>_SECURE` | No | starttls | `starttls`, `tls`, or `plain` |
+| `MAIL_SMTP_<SEG>_FROM_EMAIL` | No | `_USER` in legacy mode | Sender override without a sender list |
+| `MAIL_SMTP_<SEG>_FROM_ADDRESSES` | No | unset | Comma-separated list of allowed SMTP senders |
 | `MAIL_SMTP_<SEG>_FROM_NAME` | No | — | Display name shown with the sender address |
 | `MAIL_OAUTH2_<SEG>_PROVIDER` | No | — | `google` or `microsoft` |
 | `MAIL_OAUTH2_<SEG>_CLIENT_ID` | No | — | OAuth2 client ID |
@@ -168,6 +170,36 @@ Global settings:
 | `MAIL_SMTP_WRITE_ENABLED` | false | Enable SMTP send operations |
 | `MAIL_SMTP_SAVE_SENT` | unset | Global override; per-account choice wins, otherwise Gmail/Zoho skip the IMAP copy and other hosts save it |
 | `MAIL_SMTP_TIMEOUT_MS` | unset | Legacy send-timeout override; prefer `MAIL_SMTP_SEND_TIMEOUT_MS` (default `300000`). See [precedence](advanced-configuration.md#supported-fields) |
+
+---
+
+## Multiple senders on one SMTP account
+
+First check which addresses the provider authorizes for the login. Add
+`from_addresses = "shop@example.com,notes@example.org"` to an existing
+`[accounts.work.smtp]` table, or set the corresponding
+`MAIL_SMTP_<ID>_FROM_ADDRESSES` variable for that SMTP account.
+
+```env
+MAIL_SMTP_WORK_FROM_ADDRESSES=shop@example.com,notes@example.org
+```
+
+Run `mail-mcp config validate` for a file-backed setup, then restart the server.
+A process override replaces the entire list. A blank list is invalid. To
+return to the legacy sender override or login, remove the setting everywhere.
+
+- Even a single address requires an explicit choice for new mail, forwards
+  and ordinary IMAP draft creation. Use a tool argument such as `"from_email":"shop@example.com"`.
+  Include the login in the list only if it should be a sender.
+- Replies can use a unique listed address in the original To or Cc. Choose
+  explicitly when delivery was blind or several senders match.
+- For older IMAP drafts with an invalid or unlisted From, use `draft_update`
+  with a listed address and the complete replacement content. Review the
+  new draft before sending. Graph and EWS drafts keep their native sender.
+
+A shared display name, signatures, stored headers or provider rewrites can
+reveal your identity. Omit `from_name` when inappropriate. The server cannot
+discover Hide My Email aliases or grant permission to send from them.
 
 ---
 

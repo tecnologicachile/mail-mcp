@@ -33,6 +33,7 @@ mod errors;
 mod ews;
 mod graph;
 mod http;
+mod identity;
 mod imap;
 mod message_id;
 mod mime;
@@ -46,6 +47,11 @@ mod tls;
 use rmcp::ServiceExt;
 use rmcp::transport::stdio;
 use tracing_subscriber::EnvFilter;
+
+pub(crate) const SMTP_IDENTITIES_HELP: &str = "MAIL_SMTP_<ID>_FROM_ADDRESSES sets an optional comma-separated sender allowlist. \
+Supply from_email for new mail, forwards and ordinary IMAP drafts. \
+Replies require a unique To/Cc match or an explicit choice. \
+Omit the setting to disable it. Blank values are invalid.";
 
 /// Starts the MCP server, or runs a config or account command.
 fn main() {

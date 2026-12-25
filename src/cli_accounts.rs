@@ -2041,6 +2041,33 @@ host = \"imap.example.org\" # other-host
     }
 
     #[test]
+    fn identity_activation_edit() {
+        let mut doc =
+            "[accounts.work.smtp]\nhost = 'old.example.org'\nfrom_addresses = 'shop@example.com'\n"
+                .parse::<DocumentMut>()
+                .unwrap();
+        let mut draft = imap_draft("imap.example.org", "login@example.org", SecretInput::Keep);
+        draft.smtp = Some(SmtpFields {
+            host: "smtp.example.org".into(),
+            port: 587,
+            user: "login@example.org".into(),
+            pass: Some(SecretInput::Keep),
+            security: "starttls".into(),
+            save_sent: SentPolicy::ProviderDefault,
+            from_email: OptionalString::Keep,
+        });
+        apply_account(&mut doc, &draft).unwrap();
+        assert_eq!(
+            doc["accounts"]["work"]["smtp"]["host"].as_str(),
+            Some("smtp.example.org")
+        );
+        assert_eq!(
+            doc["accounts"]["work"]["smtp"]["from_addresses"].as_str(),
+            Some("shop@example.com")
+        );
+    }
+
+    #[test]
     fn editing_a_value_keeps_its_comment_and_a_blank_secret() {
         let mut doc = "[accounts.work.imap]\nhost = \"old.example\" # keep-me\npass = \"super-secret-value\"\n"
             .parse::<DocumentMut>()

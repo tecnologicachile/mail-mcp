@@ -350,3 +350,21 @@ fn explicit_missing_config_fails_for_accounts_list() {
     assert!(!config.exists());
     assert!(!combined(&output).contains(SECRET));
 }
+
+#[test]
+fn identity_activation_help() {
+    let dir = TempDir::new().unwrap();
+    let key = "MAIL_SMTP_<ID>_FROM_ADDRESSES";
+    let output = run_with_env(
+        dir.path(),
+        &["--help"],
+        &[
+            ("MAIL_SMTP_WORK_FROM_ADDRESSES", "hidden@example.invalid"),
+            ("MAIL_SMTP_WORK_PASS", SECRET),
+        ],
+    );
+    assert_success(&output);
+    assert!(String::from_utf8_lossy(&output.stdout).contains(key));
+    assert!(!combined(&output).contains("hidden@example.invalid"));
+    assert!(!combined(&output).contains(SECRET));
+}

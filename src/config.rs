@@ -11,6 +11,7 @@ use secrecy::SecretString;
 
 use crate::config_file::{Settings, segments_with_suffix};
 use crate::errors::{AppError, AppResult};
+use crate::identity::parse_list;
 use crate::oauth2::{OAuth2AccountConfig, OAuth2Provider};
 use crate::smtp::{SmtpAccountConfig, SmtpSecurity};
 
@@ -541,6 +542,16 @@ fn load_smtp_accounts(
     settings: &Settings,
     oauth2_accounts: &HashMap<String, OAuth2AccountConfig>,
 ) -> AppResult<HashMap<String, SmtpAccountConfig>> {
+    // Host-based discovery must not silently skip a sender policy, even
+    // for an IMAP-only account whose drafts would otherwise use its login.
+    for seg in segments_with_suffix(settings, "MAIL_SMTP_", "FROM_ADDRESSES") {
+        required_setting_for(
+            settings,
+            &format!("MAIL_SMTP_{seg}_HOST"),
+            &account_id_from_segment(&seg),
+            "SMTP",
+        )?;
+    }
     let segments = segments_with_suffix(settings, "MAIL_SMTP_", "HOST");
 
     let mut smtp_accounts = HashMap::new();
@@ -593,16 +604,19 @@ fn load_smtp_accounts(
             _ => None,
         };
 
+        let from_addresses = setting(settings, &format!("{prefix}FROM_ADDRESSES"))
+            .map(parse_list)
+            .transpose()?;
+
         let from_name = match setting(settings, &format!("{prefix}FROM_NAME")) {
             Some(v) if !v.trim().is_empty() => {
-                let v = v.trim();
-                if v.chars().any(char::is_control) || v.chars().count() > 200 {
+                if v.chars().any(char::is_control) || v.trim().chars().count() > 200 {
                     return Err(AppError::InvalidInput(format!(
                         "SMTP account '{account_id}': {prefix}FROM_NAME must be at most 200 \
                          characters with no control characters"
                     )));
                 }
-                Some(v.to_owned())
+                Some(v.trim().to_owned())
             }
             _ => None,
         };
@@ -619,6 +633,7 @@ fn load_smtp_accounts(
                 auth_method,
                 save_sent,
                 from_email,
+                from_addresses,
                 from_name,
             },
         );
@@ -662,13 +677,13 @@ fn required_setting_for(
 /// sanity gate, not an RFC 5322 validator. Dotless hostnames (e.g.
 /// `user@localhost`, `alerts@intranet`) are accepted because they are
 /// legitimate on corporate internal relays.
-fn is_valid_email(value: &str) -> bool {
-    let at = value.matches('@').count();
-    if at != 1 {
-        return false;
-    }
-    let (local, domain) = value.split_once('@').unwrap();
-    !local.is_empty() && !domain.is_empty() && !value.contains(char::is_whitespace)
+pub(crate) fn is_valid_email(value: &str) -> bool {
+    value.split_once('@').is_some_and(|(local, domain)| {
+        !local.is_empty()
+            && !domain.is_empty()
+            && !domain.contains('@')
+            && !value.contains(char::is_whitespace)
+    })
 }
 
 /// Read a required setting, returning an error if it is missing or empty.
@@ -870,6 +885,7 @@ mod tests {
                 auth_method: AuthMethod::Password,
                 save_sent: account_save_sent,
                 from_email: None,
+                from_addresses: None,
                 from_name: None,
             },
         );
@@ -1072,6 +1088,58 @@ mod tests {
     }
 
     #[test]
+    fn identity_activation_orphan() {
+        let mut s = settings(&[
+            ("MAIL_SMTP_WORK_HOST", "smtp.example.org"),
+            ("MAIL_SMTP_WORK_USER", "login@example.org"),
+        ]);
+        assert!(
+            ServerConfig::load(&s).unwrap().smtp_accounts["work"]
+                .from_addresses
+                .is_none()
+        );
+        s.insert(
+            "MAIL_SMTP_OTHER_FROM_ADDRESSES".into(),
+            "shop@example.com".into(),
+        );
+        assert!(ServerConfig::load(&s).is_err());
+        s.insert("MAIL_IMAP_OTHER_HOST".into(), "imap.example.org".into());
+        s.insert("MAIL_IMAP_OTHER_USER".into(), "login@example.org".into());
+        s.insert("MAIL_IMAP_OTHER_PASS".into(), "test-password".into());
+        assert!(ServerConfig::load(&s).is_err());
+        s.insert("MAIL_SMTP_OTHER_HOST".into(), "  ".into());
+        assert!(ServerConfig::load(&s).is_err());
+    }
+
+    #[test]
+    fn identity_activation_invalid_settings() {
+        let mut s = settings(&[
+            ("MAIL_SMTP_WORK_HOST", "smtp.example.org"),
+            ("MAIL_SMTP_WORK_USER", "login@example.org"),
+        ]);
+        for value in [
+            "",
+            "  ",
+            "shop@example.com,",
+            "shop@example.com,SHOP@example.com",
+            "shop@example.com\n",
+            "local@[127.0.0.1]",
+            "bad",
+        ] {
+            s.insert("MAIL_SMTP_WORK_FROM_ADDRESSES".into(), value.into());
+            let error = ServerConfig::load(&s).unwrap_err();
+            assert!(!error.to_string().contains('@'));
+        }
+        s.insert(
+            "MAIL_SMTP_WORK_FROM_ADDRESSES".into(),
+            "notes@example.org".into(),
+        );
+        assert!(ServerConfig::load(&s).is_ok());
+        s.insert("MAIL_SMTP_WORK_FROM_EMAIL".into(), "bad".into());
+        assert!(ServerConfig::load(&s).is_err());
+    }
+
+    #[test]
     fn smtp_graph_and_ews_only_accounts_load_without_imap() {
         let secret = "super-secret-token-value";
         let smtp = ServerConfig::load(&settings(&[
@@ -1268,6 +1336,20 @@ mod tests {
                 .to_string()
                 .contains("missing MAIL_OAUTH2_WORK_REFRESH_TOKEN")
         );
+    }
+
+    #[test]
+    fn identity_rejects_control_characters_before_trimming_the_display_name() {
+        for name in ["Alice\n", "\tAlice", "Alice\r\nBcc: hidden@example.org"] {
+            let s = settings(&[
+                ("MAIL_SMTP_WORK_HOST", "smtp.example.org"),
+                ("MAIL_SMTP_WORK_USER", "login@example.org"),
+                ("MAIL_SMTP_WORK_FROM_ADDRESSES", "shop@example.org"),
+                ("MAIL_SMTP_WORK_FROM_NAME", name),
+            ]);
+            let error = ServerConfig::load(&s).unwrap_err().to_string();
+            assert!(error.contains("FROM_NAME") && !error.contains(name));
+        }
     }
 
     #[test]

@@ -643,6 +643,9 @@ pub struct SmtpSendMessageInput {
     /// Account identifier (defaults to `"default"`)
     #[serde(default = "default_account_id")]
     pub account_id: String,
+    /// Bare sender address. Required when an authorized sender list is configured.
+    /// Omit for accounts using the legacy sender. A blank string is invalid.
+    pub from_email: Option<String>,
     /// Recipient email addresses (1..50)
     pub to: Vec<String>,
     /// CC recipients (optional, max 50)
@@ -681,6 +684,9 @@ pub struct SmtpReplyMessageInput {
     /// Account identifier (defaults to `"default"`)
     #[serde(default = "default_account_id")]
     pub account_id: String,
+    /// Bare authorized sender. Omit for the legacy sender or to infer a unique
+    /// configured address from the original To and Cc. Blank strings are invalid.
+    pub from_email: Option<String>,
     /// Stable message ID of the message to reply to
     pub message_id: String,
     /// Reply body (plain text).
@@ -710,6 +716,9 @@ pub struct SmtpForwardMessageInput {
     /// Account identifier (defaults to `"default"`)
     #[serde(default = "default_account_id")]
     pub account_id: String,
+    /// Bare sender address. Required when an authorized sender list is configured.
+    /// Omit for accounts using the legacy sender. A blank string is invalid.
+    pub from_email: Option<String>,
     /// Stable message ID of the message to forward
     pub message_id: String,
     /// Forward recipients (1..50)
@@ -748,6 +757,9 @@ pub struct DraftCreateInput {
     /// Account identifier (defaults to `"default"`)
     #[serde(default = "default_account_id")]
     pub account_id: String,
+    /// Bare sender address, required for IMAP drafts with an SMTP sender list.
+    /// Omit on all other accounts.
+    pub from_email: Option<String>,
     /// Recipient email addresses (1..50)
     pub to: Vec<String>,
     /// CC recipients (optional, max 50)
@@ -787,6 +799,9 @@ pub struct DraftUpdateInput {
     /// Account identifier (defaults to `"default"`)
     #[serde(default = "default_account_id")]
     pub account_id: String,
+    /// Bare sender address to change or repair an IMAP draft with an SMTP sender list.
+    /// Omit to retain an authorized stored address, or on other accounts.
+    pub from_email: Option<String>,
     /// `draft_id` returned by `draft_create`, `draft_update` or `draft_list`
     pub draft_id: String,
     /// Recipient email addresses (1..50)
@@ -819,13 +834,45 @@ pub struct DraftUpdateInput {
 }
 
 /// Input: send an existing draft and remove it from Drafts
-#[derive(Debug, Clone, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, JsonSchema)]
 pub struct DraftSendInput {
     /// Account identifier (defaults to `"default"`)
     #[serde(default = "default_account_id")]
     pub account_id: String,
     /// `draft_id` of the draft to send
     pub draft_id: String,
+}
+
+// Reject just this key, even if null, without changing the public schema
+// or disabling compatibility with unrelated future arguments.
+#[derive(Deserialize)]
+struct DraftSendWire {
+    #[serde(default = "default_account_id")]
+    account_id: String,
+    draft_id: String,
+    #[serde(
+        rename = "from_email",
+        default,
+        deserialize_with = "reject_send_choice"
+    )]
+    _choice: (),
+}
+
+fn reject_send_choice<'de, D: serde::Deserializer<'de>>(_: D) -> Result<(), D::Error> {
+    Err(serde::de::Error::custom(
+        "draft_send does not accept from_email; use draft_update and review the replacement first",
+    ))
+}
+
+// Deriving with serde(try_from) would redirect the schema to DraftSendWire.
+impl<'de> Deserialize<'de> for DraftSendInput {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let input = DraftSendWire::deserialize(deserializer)?;
+        Ok(Self {
+            account_id: input.account_id,
+            draft_id: input.draft_id,
+        })
+    }
 }
 
 /// Input: delete a draft
@@ -961,4 +1008,36 @@ pub struct MailboxStatusInfo {
     pub unseen: u32,
     /// Number of recent messages
     pub recent: u32,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::DraftSendInput;
+
+    #[test]
+    fn identity_stored_key_presence() {
+        let mut v = serde_json::json!({"draft_id":"d","future":true});
+        let input = serde_json::from_value::<DraftSendInput>(v.clone()).unwrap();
+        assert_eq!(input.account_id, "default");
+        assert_eq!(input.draft_id, "d");
+        for x in [
+            serde_json::Value::Null,
+            serde_json::json!("shop@example.com"),
+            serde_json::json!({}),
+        ] {
+            v["from_email"] = x;
+            let error = serde_json::from_value::<DraftSendInput>(v.clone()).unwrap_err();
+            assert!(error.to_string().contains("draft_update"));
+        }
+    }
+
+    #[test]
+    fn identity_stored_schema() {
+        let schema = serde_json::to_value(schemars::schema_for!(DraftSendInput)).unwrap();
+        let properties = schema["properties"].as_object().unwrap();
+        assert_eq!(properties.len(), 2);
+        assert!(properties.contains_key("account_id"));
+        assert!(properties.contains_key("draft_id"));
+        assert_eq!(schema["required"], serde_json::json!(["draft_id"]));
+    }
 }

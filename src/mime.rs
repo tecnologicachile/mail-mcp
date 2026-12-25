@@ -37,6 +37,8 @@ pub struct ParsedMessage {
     pub attachments: Vec<AttachmentInfo>,
 }
 
+pub(crate) mod addresses;
+
 /// Parse RFC822 message into structured representation
 ///
 /// Extracts headers, body text/HTML, and attachment info. Sanitizes

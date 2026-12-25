@@ -276,7 +276,7 @@ Community release — both changes came from external contributors. Thank you!
 - **`effective_from()` helper + `FROM_EMAIL` startup validation** by
   [@arwack](https://github.com/arwack) in
   [#29](https://github.com/tecnologicachile/mail-mcp/pull/29) — the follow-up
-  to their #19. The `from_email` → `user` fallback now lives in one place
+  to their #19. The legacy `from_email` → `user` fallback lives in one place
   (`SmtpAccountConfig::effective_from()`), and `MAIL_SMTP_<ID>_FROM_EMAIL` is
   validated when the server starts instead of failing on the first send.
 - **Behavior change — read before upgrading:** a malformed `FROM_EMAIL`
@@ -356,8 +356,8 @@ Community release — all three changes came from external contributors. Thank y
   [#19](https://github.com/tecnologicachile/mail-mcp/pull/19). For shared/group
   mailboxes where SMTP authenticates with a personal account but the From
   address should be the group address. Applies to send, reply (including
-  reply-all self-address detection) and forward; falls back to `_USER` when
-  unset.
+  reply-all self-address detection) and forward. Without a sender list,
+  an unset override falls back to `_USER`.
 - **Sent-mail copies are now marked `\Seen`** by
   [@ray-of-darkness](https://github.com/ray-of-darkness) in
   [#9](https://github.com/tecnologicachile/mail-mcp/pull/9). Copies the MCP
@@ -742,7 +742,7 @@ Microsoft blocks SMTP on personal accounts. Use Graph API instead:
 
 Get your token in 1 minute with device code flow. See [Account Setup Guide](docs/account-setup.md).
 
-## 37 MCP Tools
+## MCP Tools
 
 ### Read (10 tools)
 
@@ -934,8 +934,13 @@ see the [TOML configuration reference](docs/advanced-configuration.md#toml-confi
 | `MAIL_SMTP_<ID>_USER` | Yes | — | Username |
 | `MAIL_SMTP_<ID>_PASS` | No | — | Password (optional with OAuth2) |
 | `MAIL_SMTP_<ID>_SECURE` | No | starttls | `starttls`, `tls`, or `plain` |
-| `MAIL_SMTP_<ID>_FROM_EMAIL` | No | = `_USER` | Sender address when it differs from the SMTP auth username (e.g. shared/group mailboxes) |
+| `MAIL_SMTP_<ID>_FROM_EMAIL` | No | `_USER` in legacy mode | Sender override for accounts without a sender list (e.g. shared mailboxes) |
+| `MAIL_SMTP_<ID>_FROM_ADDRESSES` | No | unset | Authorized senders, e.g. `shop@example.com,notes@example.org`. Supply `from_email` for new mail, forwards and ordinary IMAP draft creation. Replies need a unique match in the original To/Cc or an explicit choice. |
 | `MAIL_SMTP_<ID>_FROM_NAME` | No | unset | Display name for the From header, e.g. `Jane Doe` (non-ASCII allowed, max 200 characters) |
+
+Even a single entry enables the list. Include the login address only if it
+should be available for sending. Blank lists are invalid. See
+[setting up multiple senders](docs/account-setup.md#multiple-senders-on-one-smtp-account).
 
 ### OAuth2 (per account)
 
