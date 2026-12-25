@@ -14,6 +14,150 @@ It is the source of truth for tool names, input/output shapes, validation bounds
 - Output style: concise summaries with bounded structured data.
 - Compatibility: no backward compatibility requirement with earlier implementations.
 
+## SMTP reply approval
+
+Use MCP `tools/list` to check for both tools and each requested argument,
+including `cursor` on preview and `preview_fingerprint` on send. If support
+is missing, explain that checked replies require an upgrade. Never probe by
+sending or assume older servers honor Reply-To. Curated headers alone cannot
+predict delivery. Legacy clients can still confirm manually and send without
+the new fields.
+
+### Shared reply inputs
+
+Both tools require IMAP read access and a configured SMTP account. The
+source account must match the locator before any network access.
+
+| Argument | Type and default | Meaning |
+| --- | --- | --- |
+| `account_id` | string, `"default"` | Account for both IMAP and SMTP |
+| `message_id` | required string | Stable IMAP locator of the original |
+| `body_text` | required string | Plain text reply |
+| `body_html` | optional string | Separate HTML alternative. Keep wrapper tags out of both fields |
+| `reply_all` | boolean, `false` | Include original To and Cc and exclude self |
+| `include_original_attachments` | boolean, `false` | Copy original attachments after new files |
+| `attachments` | array, `[]` | Objects with exactly one of `file_path` and `content_base64`, plus optional `filename` and `content_type` strings |
+
+Only use `from_email` if both tools advertise it. Otherwise omit the key
+entirely. Even an explicit null is rejected when unsupported. If advertised,
+null means omission. With an authorized sender list, choose a listed address
+or let the server infer exactly one match from original To and Cc. Without
+a list, omit the selection and the server uses the default sender.
+
+Both modes use every Reply-To mailbox, falling back to From only if Reply-To
+is absent. A repeated, blank or malformed address field in use, even a
+single bad list member, fails the whole request. Unused fields do not block a reply.
+Ordinary replies may target the sender. Reply-all adds original To after
+the primary list, then Cc, excluding the effective SMTP From everywhere.
+When a sender list is configured, reply-all also excludes every listed
+identity and valid email addresses used for IMAP or SMTP login.
+Deduplication compares whole bare addresses ignoring ASCII case, keeping
+the first spelling and display name. To takes priority over Cc. Bcc is
+ignored. A surviving Cc list stays in Cc even when To is empty. At least one
+recipient must remain.
+
+The subject defaults to `Re:` for a missing or blank subject. Keep an existing
+`Re:` prefix in any ASCII case, otherwise prepend `Re: `. Threading uses the
+original Message-ID only when it is a single valid parent. References keeps
+valid IDs in order, deduplicates them and puts the valid parent last.
+A single valid In-Reply-To supplies the prior ancestor only when References
+is absent. Empty threading headers are omitted.
+
+By default the server reads only complete headers (up to 40 MiB), regardless
+of body size. Opting into copying limits the complete source
+to 40 MiB, 256 MIME nodes and 20 levels including the root. New and copied
+files together may total 50 files and 25 MiB decoded, inclusive. Copied files
+are non-multipart parts marked as attachments or carrying a Content-Type
+`name`. That name takes precedence over a disposition filename. Unreadable
+or oversized requested files fail preparation. Without copying, existing
+upload rules apply.
+
+### `smtp_preview_reply`
+
+Read-only, idempotent and open-world, with `destructiveHint=false`. No SMTP
+connection, flag change, APPEND, draft or stored preparation. Neither write
+flag is required for mailbox reads or caller-supplied bytes. Every
+`file_path` requires `MAIL_SMTP_WRITE_ENABLED=true` before any path lookup
+on **every** page. The same `MAIL_ATTACHMENT_UPLOAD_DIR` confinement as
+send applies when configured.
+
+Omit `cursor` initially. Repeat the identical inputs with each `next_cursor`
+as `cursor` (opaque string, at most 128 characters) until null. Unknown
+preview arguments, including `preview_fingerprint`, are rejected. Each page
+rechecks access and recomputes the reply. A changed preparation returns
+`conflict` before a now-out-of-range page can be served.
+
+The standard envelope carries `summary`, timing `meta` and these `data` fields.
+
+- Every page repeats `status: "ok"`, `account_id`, `source_message_id`,
+  `reply_all`, `include_original_attachments`, the current SMTP write flag
+  `send_enabled`, formatted `from`, bare `envelope_from`, ordered formatted
+  arrays `to`, `cc`, empty `bcc`, final `subject` and `fingerprint`.
+- `page` starts at zero. Each of `body_text` and `body_html` carries up to
+  16,384 Unicode scalars per page. Absent alternatives are null and exhausted
+  ones yield empty strings. Concatenate pages separately for each rendition.
+- `attachments` contains up to 10 entries per page in delivery order, including
+  duplicates. Entries contain `filename`, `media_type`, `disposition`
+  (`attachment`), `cid` (null), `size_bytes` (decoded) and `origin` (`new`
+  or `original`). Paths and file contents are omitted. `next_cursor` is null
+  only when all three streams end.
+
+### `smtp_reply_message`
+
+`smtp_reply_message` accepts an optional `preview_fingerprint` from
+`smtp_preview_reply`. Check support in `tools/list` before relying on it.
+After the SMTP write gate, malformed values outside `^reply-v1[.][0-9a-f]{64}$`
+return `invalid_input` before IMAP access. Current source and validation
+errors retain their usual codes. If the prepared reply differs, the server
+returns `conflict` without sending or archiving. Preview again and obtain
+fresh approval. Omitting the field skips drift detection.
+
+The SHA-256 digest covers the source account and locator, reply and copying
+modes, sender address and display name, envelope, ordered recipient lists,
+subject, threading and Reply-To headers, normalized body alternatives and
+ordered attachment metadata and contents. Generated dates, outbound IDs and MIME boundaries are excluded.
+The digest grants no permission and records no approval.
+
+Send always requires `MAIL_SMTP_WRITE_ENABLED=true` before source access.
+Successful `data` contains `status: "ok"`, `account_id`, the outbound
+`message_id`, the source locator in `in_reply_to` and `saved_to_sent` (true
+for success, false for failed archival, null if skipped). Do not resend
+because archiving failed.
+
+JSON-RPC errors carry `data.code`. Bad recipients, cross-account locators,
+disabled writes, invalid attachments or cursors and exceeded limits return
+`invalid_input` (invalid params). Missing accounts or UIDs return `not_found`.
+Changed UIDVALIDITY or a changed fingerprint returns `conflict`. Authentication,
+timeouts and other transport failures use `auth_failed`, `timeout` and
+`internal`. Preparation errors never submit or archive a reply.
+
+### Cc-only example
+
+Suppose the account sends as `me@example.com`. The original has From
+`alerts@example.com`, Reply-To `me@example.com`, To `ME@example.com`, Cc
+`guest@example.com` and subject `Status`. Call `smtp_preview_reply` with
+these arguments after discovery.
+
+```json
+{
+  "message_id": "imap:default:INBOX:7:42",
+  "reply_all": true,
+  "body_text": "Confirmed.",
+  "body_html": "<p>Confirmed.</p>"
+}
+```
+
+The preview has `to: []`, `cc: ["guest@example.com"]`, `bcc: []`,
+`subject: "Re: Status"`, no files and `next_cursor: null`. For longer replies,
+assemble all pages first. Show the actual From, every recipient, subject,
+one inert rendering covering any differences between alternatives and
+every filename and size. Never execute mail content or load remote assets.
+
+After explicit confirmation, call `smtp_reply_message` with the same four
+arguments plus `preview_fingerprint` set to the exact `data.fingerprint`.
+Keep the original body fields separate and omit `cursor`. Only the guest
+receives the reply, in Cc, with no To header.
+
 ## Shared Input Types
 
 ### `account_id`
@@ -483,7 +627,7 @@ Transport (see `docs/advanced-configuration.md#remote-http-transport`):
 - `MAIL_MCP_HTTP_PORT` (default `8000`)
 - `MAIL_MCP_HTTP_PATH` (default `/mcp`)
 
-Authentication errors: any NO/BAD reply to IMAP LOGIN or AUTHENTICATE, and an SMTP 534/535 or other auth rejection, is `auth_failed` (not retryable) with the server text kept and secrets removed. `imap_verify_account`, `imap_list_mailboxes`, `imap_search_messages`, `imap_get_message`, `imap_get_attachment`, `imap_get_message_raw`, `imap_update_message_flags`, `imap_copy_message`, `imap_move_message` and `imap_delete_message` report it as an issue (`data.issues[]` with `stage: "connect_authenticated"`, `data.status: "failed"`). The other tools, including `imap_search_all_mailboxes`, `imap_mailbox_status`, the bulk and search-and tools and every `smtp_*` tool, return a JSON-RPC error whose `data.code` is `auth_failed`. Clients should handle both.
+Authentication errors: any NO/BAD reply to IMAP LOGIN or AUTHENTICATE, and an SMTP 534/535 or other auth rejection, is `auth_failed` (not retryable) with the server text kept and secrets removed. The SMTP reply and preview tools omit server text to protect mailbox values. `imap_verify_account`, `imap_list_mailboxes`, `imap_search_messages`, `imap_get_message`, `imap_get_attachment`, `imap_get_message_raw`, `imap_update_message_flags`, `imap_copy_message`, `imap_move_message` and `imap_delete_message` report it as an issue (`data.issues[]` with `stage: "connect_authenticated"`, `data.status: "failed"`). The other tools, including `imap_search_all_mailboxes`, `imap_mailbox_status`, the bulk and search-and tools and every `smtp_*` tool, return a JSON-RPC error whose `data.code` is `auth_failed`. Clients should handle both.
 
 Startup:
 

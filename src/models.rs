@@ -691,15 +691,123 @@ pub struct SmtpReplyMessageInput {
     /// Separate field from `body_text`: pass the HTML itself, never wrapped
     /// in pseudo-tags like `<body_html>`; the server rejects them.
     pub body_html: Option<String>,
-    /// Reply to all recipients (default: false, reply to sender only)
+    /// Target Reply-To (From only if absent). Set true to include To and Cc and exclude self.
     #[serde(default)]
     pub reply_all: bool,
     /// Include original email's attachments in the reply (default: false)
     #[serde(default)]
     pub include_original_attachments: bool,
-    /// Additional file attachments (optional, base64-encoded)
+    /// New files. Supply exactly one of file_path or content_base64 per attachment.
     #[serde(default)]
     pub attachments: Vec<AttachmentInput>,
+    /// Optional fingerprint from smtp_preview_reply. A changed reply requires fresh approval.
+    #[schemars(regex(pattern = r"^reply-v1[.][0-9a-f]{64}$"))]
+    pub preview_fingerprint: Option<String>,
+    // Keep forward compatibility for other fields, but never silently discard
+    // a sender selection (including a supplied null).
+    #[cfg(not(mail_identity))]
+    #[serde(
+        default,
+        rename = "from_email",
+        deserialize_with = "reject_reply_sender"
+    )]
+    #[schemars(skip)]
+    _unsupported_sender: (),
+}
+
+#[cfg(not(mail_identity))]
+fn reject_reply_sender<'de, D: serde::Deserializer<'de>>(_: D) -> Result<(), D::Error> {
+    Err(serde::de::Error::custom(
+        "from_email is unsupported for SMTP replies",
+    ))
+}
+
+/// Input: inspect a reply without sending it. Repeat the same inputs on each page.
+#[derive(Debug, Clone, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct SmtpPreviewReplyInput {
+    /// Account identifier (defaults to `"default"`)
+    #[serde(default = "default_account_id")]
+    pub account_id: String,
+    /// Authorized bare sender. Omit for the default sender or to infer one
+    /// listed address from the original To and Cc. Blank strings are invalid.
+    #[cfg(mail_identity)]
+    pub from_email: Option<String>,
+    /// Stable IMAP message ID of the message to reply to
+    pub message_id: String,
+    /// Plain text reply, without wrapper tags
+    pub body_text: String,
+    /// Optional HTML reply, separate from the plain text
+    pub body_html: Option<String>,
+    /// Also reply to To and Cc, excluding self (default: false)
+    #[serde(default)]
+    pub reply_all: bool,
+    /// Copy original attachments after new files (default: false)
+    #[serde(default)]
+    pub include_original_attachments: bool,
+    /// Supply exactly one of file_path or content_base64 per attachment.
+    /// Local file paths require SMTP write permission on every page.
+    #[serde(default)]
+    pub attachments: Vec<AttachmentInput>,
+    /// Omit on the first page, then pass the previous next_cursor until null.
+    #[schemars(length(max = 128))]
+    pub cursor: Option<String>,
+}
+
+impl SmtpPreviewReplyInput {
+    pub fn into_request(self) -> (SmtpReplyMessageInput, Option<String>) {
+        (
+            SmtpReplyMessageInput {
+                account_id: self.account_id,
+                message_id: self.message_id,
+                body_text: self.body_text,
+                body_html: self.body_html,
+                reply_all: self.reply_all,
+                include_original_attachments: self.include_original_attachments,
+                attachments: self.attachments,
+                preview_fingerprint: None,
+                #[cfg(mail_identity)]
+                from_email: self.from_email,
+                #[cfg(not(mail_identity))]
+                _unsupported_sender: (),
+            },
+            self.cursor,
+        )
+    }
+}
+
+/// One page of the prepared reply, with envelope details repeated on each page.
+#[derive(Debug, Clone, Serialize, JsonSchema)]
+pub struct ReplyPage {
+    pub status: String,
+    pub account_id: String,
+    pub source_message_id: String,
+    pub reply_all: bool,
+    pub include_original_attachments: bool,
+    pub send_enabled: bool,
+    pub from: String,
+    pub envelope_from: String,
+    pub to: Vec<String>,
+    pub cc: Vec<String>,
+    pub bcc: Vec<String>,
+    pub subject: String,
+    pub fingerprint: String,
+    pub page: usize,
+    pub body_text: Option<String>,
+    pub body_html: Option<String>,
+    pub attachments: Vec<ReplyFile>,
+    pub next_cursor: Option<String>,
+}
+
+/// Metadata only. Never include a local path or file contents in a preview.
+#[derive(Debug, Clone, Serialize, JsonSchema)]
+pub struct ReplyFile {
+    pub filename: String,
+    pub media_type: String,
+    pub disposition: String,
+    pub origin: String,
+    pub cid: Option<String>,
+    pub size_bytes: usize,
 }
 
 /// Input: forward an existing message via SMTP

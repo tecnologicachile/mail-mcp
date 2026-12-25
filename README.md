@@ -742,9 +742,9 @@ Microsoft blocks SMTP on personal accounts. Use Graph API instead:
 
 Get your token in 1 minute with device code flow. See [Account Setup Guide](docs/account-setup.md).
 
-## 37 MCP Tools
+## MCP Tools
 
-### Read (10 tools)
+### Read (11 tools)
 
 | Tool | What it does |
 |------|-------------|
@@ -758,6 +758,26 @@ Get your token in 1 minute with device code flow. See [Account Setup Guide](docs
 | `imap_get_message` | Parsed message (text, HTML, attachments) |
 | `imap_get_message_raw` | RFC822 source |
 | `imap_get_attachment` | Download one attachment to disk (bypasses the raw size cap) |
+| `smtp_preview_reply` | Inspect the actual sender, recipients, body and files of a threaded reply without sending |
+
+#### Review an SMTP reply
+
+Replies use Reply-To and fall back to From only when Reply-To is absent. A
+malformed Reply-To stops the reply. Reply-all excludes your own addresses
+and preserves Cc-only delivery.
+
+Check `tools/list` for both reply tools and the options you need. Call
+`smtp_preview_reply` with the message ID and your reply. Repeat with each
+`next_cursor` as `cursor` until null. Review the sender, every recipient,
+subject, full body and all filenames and sizes. After explicit approval,
+call `smtp_reply_message` with the original inputs and the returned
+`fingerprint` as `preview_fingerprint`. Omit the cursor. A change requires
+a new preview and approval. Upgrade older servers for this workflow.
+
+Preview needs IMAP and SMTP configuration. Local `file_path` inputs require
+SMTP write permission on every page. Sending always requires it. See the
+[reply contract and Cc-only example](docs/tool-contract.md#smtp-reply-approval)
+for copying limits and error handling.
 
 ### Write (11 tools)
 
